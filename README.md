@@ -4,11 +4,11 @@ Terminal based Todo app
 
 [![CI](https://github.com/nattfalk/termido/actions/workflows/ci.yml/badge.svg)](https://github.com/nattfalk/termido/actions/workflows/ci.yml)
 
-A full-screen todo list for the terminal, written in Rust. Tasks are stored in
-a local SQLite database.
+A full-screen todo list for the terminal, written in Rust. Tasks are grouped
+into projects and stored in a local SQLite database.
 
 ```text
- termido  Main                                                           3 open
+ termido  Home / Main                                                    3 open
  ●  Buy milk
     Two liters, the organic kind if they have it. Also check the oat milk pric…
  ○  Call the plumber
@@ -16,7 +16,8 @@ a local SQLite database.
  ○  Renew passport
 
 
- New (n)  Details (d)  Done (x)  Remove (r)  Reorder (o)  History (h)  Quit (q)
+ New (n)  Details (d)  Done (x)  Remove (r)  Reorder (o)  History (h)
+ Switch (p)  Projects (P)  Quit (q)
 ```
 
 ## Install
@@ -70,13 +71,39 @@ termido
 opens the app. It uses the whole terminal and needs at least 40 columns and
 10 rows.
 
-There are two views. **Main** lists the open tasks, **History** the completed
-ones. The row the cursor is on is marked with `●`, all others with `○`. The
-bottom row always shows the commands that are available.
+Every task belongs to a project, and the app shows one project at a time. Its
+name is in the top row, next to the name of the view:
+
+- **Main** lists the project's open tasks,
+- **History** lists its completed tasks,
+- **Projects** lists all projects.
+
+The row the cursor is on is marked with `●`, all others with `○`. The bottom
+rows always show the commands that are available.
+
+### Projects
+
+The first time termido starts it asks what to call your first project. Press
+`Enter` without typing anything to call it `Default`. After that, termido
+opens the project you used last.
+
+- `p` opens a list of your projects on top of the tasks. Type a few letters to
+  narrow it down, pick one with `Up` / `Down`, and press `Enter` to switch.
+- `P` (`Shift+P`) opens the Projects view, where you create, rename and remove
+  projects.
+- To move a task to another project, edit it and change its **Project** field.
+  The task lands at the top of the other project.
+
+Removing a project also removes every task in it, open and completed. termido
+asks first and says how many tasks that is. The last remaining project cannot
+be removed.
+
+A project name can be up to 40 characters, and two projects cannot share a
+name (`Work` and `work` count as the same).
 
 ### Keys
 
-In the list:
+In Main and History:
 
 | Key                           | Action                                             |
 | ----------------------------- | -------------------------------------------------- |
@@ -90,20 +117,38 @@ In the list:
 | `o`                           | Reorder: move the task up or down                  |
 | `h`                           | Switch to History                                  |
 | `m`                           | Switch back to Main (shown instead of `h`)         |
+| `p`                           | Switch to another project                          |
+| `P`                           | Open the Projects view                             |
 | `q` or `Ctrl+C`               | Quit                                               |
 
 New tasks are added at the top. To change the order, press `o`, move the task
 with `Up` / `Down` (`g` / `G` for top / bottom), then `Enter` to save or `Esc`
-to put it back.
+to put it back. Each project has its own order.
+
+In the Projects view:
+
+| Key                           | Action                                             |
+| ----------------------------- | -------------------------------------------------- |
+| `Up` / `Down` or `k` / `j`    | Move the cursor (`g` / `G`, `PgUp` / `PgDn` too)   |
+| `n`                           | New project                                        |
+| `e`                           | Rename the project under the cursor                |
+| `r`                           | Remove the project and its tasks, after a y/n confirmation |
+| `Enter`                       | Open the project: show its tasks in Main           |
+| `m`                           | Back to Main without switching project             |
+| `q` or `Ctrl+C`               | Quit                                               |
 
 In the New and Edit popup:
 
 | Key                 | Action                                               |
 | ------------------- | ---------------------------------------------------- |
-| `Tab` / `Shift+Tab` | Switch between title and description                 |
+| `Tab` / `Shift+Tab` | Go to the next / previous field: title, description, project |
 | `Enter`             | In the title: go to the description. In the description: new line |
+| `Left` / `Right`    | In the project field: choose another project         |
 | `Ctrl+S`            | Save                                                 |
 | `Esc`               | Cancel (asks first if you changed anything)          |
+
+The project field is only a stop for `Tab` when there is more than one
+project.
 
 In the Details popup:
 
@@ -119,7 +164,25 @@ In the Details popup:
 termido -l 5
 ```
 
-prints the top five open tasks, in the same order as the Main view, and exits:
+prints the five open tasks that were created most recently, whatever project
+they are in, and exits. Each title starts with the name of its project:
+
+```text
+1. Home - Buy milk
+   Two liters, the organic kind if they have it.
+   Also check the oat milk price.
+2. Work - Send the invoice
+   Net 30, attach the timesheet.
+3. Home - Call the plumber
+   Kitchen sink is leaking again.
+```
+
+Add `-p` to list one project only. Its tasks are printed in the same order as
+in its Main view, and without the project name:
+
+```sh
+termido -l 5 -p Home
+```
 
 ```text
 1. Buy milk
@@ -135,16 +198,20 @@ plain text, so it works in scripts and pipes.
 
 ### Options
 
-| Option             | Meaning                                                      |
-| ------------------ | ------------------------------------------------------------ |
-| `-l`, `--list [N]` | Print the top `N` open tasks and exit (all if `N` is left out) |
-| `--db <PATH>`      | Use this database file instead of the default one            |
-| `-h`, `--help`     | Show help                                                    |
-| `-V`, `--version`  | Show the version                                             |
+| Option                   | Meaning                                                      |
+| ------------------------ | ------------------------------------------------------------ |
+| `-l`, `--list [N]`       | Print `N` open tasks and exit (all if `N` is left out)       |
+| `-p`, `--project <NAME>` | With `-l`: list only this project. Without: open the app in it |
+| `--db <PATH>`            | Use this database file instead of the default one            |
+| `-h`, `--help`           | Show help                                                    |
+| `-V`, `--version`        | Show the version                                             |
+
+The project name is matched without regard to case. A name that does not
+exist is an error, and the message lists the projects that do.
 
 ### Where tasks are stored
 
-All tasks are in one SQLite file per user, created on first start:
+All projects and tasks are in one SQLite file per user, created on first start:
 
 | System  | Path                                                |
 | ------- | --------------------------------------------------- |
@@ -152,7 +219,7 @@ All tasks are in one SQLite file per user, created on first start:
 | Linux   | `~/.local/share/termido/termido.db` (or under `$XDG_DATA_HOME`) |
 | Windows | `%APPDATA%\termido\data\termido.db`                 |
 
-To keep a separate list, for example one per project, point termido at
+To keep a completely separate set of projects and tasks, point termido at
 another file with `--db`:
 
 ```sh
@@ -197,6 +264,9 @@ opens a database made by an older one and upgrades it in place. Going back is
 not supported; an older termido refuses a database that a newer one has
 upgraded.
 
+Version 0.2.0 added projects. The first time it opens a database from 0.1.0,
+it puts all existing tasks, in their order, in a project called `Default`.
+
 To publish a release:
 
 1. Set the new version in `Cargo.toml` and run `cargo check` so that
@@ -214,6 +284,11 @@ tag does not match `Cargo.toml` or is not on `main`, runs the full CI, and
 then publishes a GitHub release with the binaries, their checksums and
 generated release notes. A tag with a suffix, such as `v0.3.0-rc.1`, is
 published as a pre-release.
+
+GitHub sometimes has no macOS runner free and cancels the macOS job after 15
+minutes, which fails the run. Nothing is wrong with the release then: re-run
+the failed jobs of that run and it continues from there. The tag stays as it
+is.
 
 ## License
 

@@ -8,9 +8,9 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragra
 use ratatui_textarea::TextArea;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Confirm, FormTarget, Mode, View};
-use crate::db::Task;
-use crate::form::{Field, Form};
+use crate::app::{App, Confirm, FormTarget, Mode, NameTarget, View};
+use crate::db::{DEFAULT_PROJECT, Project, Task};
+use crate::form::{Field, Form, NameInput};
 
 /// Marks the row the cursor is on.
 pub const CURSOR_ON: &str = "●";
@@ -33,12 +33,20 @@ const MAIN_COMMANDS: &[Command] = &[
     ("Remove", "r"),
     ("Reorder", "o"),
     ("History", "h"),
-    ("Quit", "q"),
 ];
 const HISTORY_COMMANDS: &[Command] = &[
     ("Details", "d"),
     ("Reopen", "x"),
     ("Remove", "r"),
+    ("Main", "m"),
+];
+/// Shown after the commands of both task views.
+const SHARED_COMMANDS: &[Command] = &[("Switch", "p"), ("Projects", "P"), ("Quit", "q")];
+const PROJECTS_COMMANDS: &[Command] = &[
+    ("New", "n"),
+    ("Rename", "e"),
+    ("Remove", "r"),
+    ("Open", "enter"),
     ("Main", "m"),
     ("Quit", "q"),
 ];
@@ -69,10 +77,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let commands = match (&app.mode, app.view) {
-        (Mode::Reorder { .. }, _) => REORDER_COMMANDS,
-        (_, View::Main) => MAIN_COMMANDS,
-        (_, View::History) => HISTORY_COMMANDS,
+    let commands: &[&[Command]] = match (&app.mode, app.view) {
+        (Mode::Reorder { .. }, _) => &[REORDER_COMMANDS],
+        (_, View::Main) => &[MAIN_COMMANDS, SHARED_COMMANDS],
+        (_, View::History) => &[HISTORY_COMMANDS, SHARED_COMMANDS],
+        (_, View::Projects) => &[PROJECTS_COMMANDS],
     };
     // While a popup is open the list commands are inactive, so they are dimmed.
     let popup_open = !matches!(app.mode, Mode::List | Mode::Reorder { .. });
@@ -93,11 +102,29 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Mode::List | Mode::Reorder { .. } => {}
         Mode::Details { id, scroll } => draw_details(frame, app, *id, *scroll, area),
         Mode::Form { form, target } => draw_form(frame, form, *target, area),
+        Mode::ProjectName {
+            input,
+            target,
+            error,
+        } => draw_project_name(frame, input, *target, error.as_deref(), area),
+        Mode::Picker { filter, cursor } => draw_picker(frame, app, filter, *cursor, area),
         Mode::Confirm(Confirm::Remove { title, .. }) => {
             // Leave room for the popup frame and the words around the title.
             let room = (area.width as usize).saturating_sub(24);
             let question = format!("Remove \"{}\"?", truncate(&one_line(title), room));
             draw_confirm(frame, &question, area);
+        }
+        Mode::Confirm(Confirm::RemoveProject { name, tasks, .. }) => {
+            let tail = match tasks {
+                0 => "?".to_string(),
+                1 => " and its 1 task?".to_string(),
+                n => format!(" and its {n} tasks?"),
+            };
+            // The name gives way, so that the count is never cut off: the
+            // popup and its margins take 8 columns and `Remove ""` another 9.
+            let room = (area.width as usize).saturating_sub(17 + tail.len());
+            let name = truncate(&one_line(name), room);
+            draw_confirm(frame, &format!("Remove \"{name}\"{tail}"), area);
         }
         Mode::Confirm(Confirm::Discard { form, target }) => {
             draw_form(frame, form, *target, area);
@@ -114,14 +141,24 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let name = match (&app.mode, app.view) {
+    const APP_NAME: &str = " termido";
+    // Before the first project exists there is nothing else to show.
+    let Some(project) = app.project() else {
+        frame.render_widget(Paragraph::new(Span::styled(APP_NAME, bold())), area);
+        return;
+    };
+
+    let view = match (&app.mode, app.view) {
         (Mode::Reorder { .. }, _) => "Reorder",
         (_, View::Main) => "Main",
         (_, View::History) => "History",
+        (_, View::Projects) => "Projects",
     };
-    let count = match app.view {
-        View::Main => format!("{} open", app.open.len()),
-        View::History => format!("{} done", app.done.len()),
+    let count = match (app.view, app.projects.len()) {
+        (View::Main, _) => format!("{} open", app.open.len()),
+        (View::History, _) => format!("{} done", app.done.len()),
+        (View::Projects, 1) => "1 project".to_string(),
+        (View::Projects, n) => format!("{n} projects"),
     };
     let [left, right] = Layout::horizontal([
         Constraint::Min(0),
@@ -129,52 +166,116 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(area);
 
-    let title = Line::from(vec![
-        Span::styled(" termido", bold()),
-        Span::raw("  "),
-        Span::styled(name, accent()),
-    ]);
-    frame.render_widget(Paragraph::new(title), left);
+    let mut title = vec![Span::styled(APP_NAME, bold()), Span::raw("  ")];
+    if app.view != View::Projects {
+        const SEPARATOR: &str = " / ";
+        // A long project name gives way to the view name and the count.
+        let taken = APP_NAME.len() + 2 + SEPARATOR.len() + view.len() + 2;
+        let room = (left.width as usize).saturating_sub(taken).max(1);
+        let name = truncate(&one_line(&project.name), room);
+        title.push(Span::styled(name, accent().add_modifier(Modifier::BOLD)));
+        title.push(Span::styled(SEPARATOR, dim()));
+    }
+    title.push(Span::styled(view, accent()));
+    frame.render_widget(Paragraph::new(Line::from(title)), left);
     frame.render_widget(Paragraph::new(Span::styled(count, dim())), right);
 }
 
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
-    let tasks = app.tasks();
-    if tasks.is_empty() {
-        let text = match app.view {
-            View::Main => "No tasks yet. Press n to create one.",
-            View::History => "Nothing completed yet.",
-        };
-        let row = Rect {
-            y: area.y + area.height / 2,
-            height: area.height.min(1),
-            ..area
-        };
-        let message = Paragraph::new(Span::styled(text, dim())).alignment(Alignment::Center);
-        frame.render_widget(message, row);
+    let Some(current) = app.project() else {
         return;
-    }
-
+    };
     let cursor = app.cursor();
-    let reordering = matches!(app.mode, Mode::Reorder { .. });
     let width = area.width as usize;
-    let items: Vec<ListItem> = tasks
-        .iter()
-        .enumerate()
-        .map(|(index, task)| ListItem::new(task_lines(task, index == cursor, reordering, width)))
-        .collect();
+
+    let (items, offset): (Vec<ListItem>, _) = if app.view == View::Projects {
+        // Counts are right-aligned so that they form columns.
+        let digits = |count: fn(&Project) -> usize| {
+            let most = app.projects.iter().map(count).max().unwrap_or(0);
+            most.to_string().len()
+        };
+        let (open_width, done_width) = (digits(|p| p.open), digits(|p| p.done));
+        let items = app.projects.iter().enumerate().map(|(index, project)| {
+            let counts = format!(
+                "{:>open_width$} open  {:>done_width$} done",
+                project.open, project.done
+            );
+            let is_current = project.id == current.id;
+            ListItem::new(project_line(
+                project,
+                index == cursor,
+                is_current,
+                &counts,
+                width,
+            ))
+        });
+        (items.collect(), &app.projects_offset)
+    } else {
+        let tasks = app.tasks();
+        if tasks.is_empty() {
+            let text = match app.view {
+                View::History => "Nothing completed yet.",
+                _ => "No tasks yet. Press n to create one.",
+            };
+            let row = Rect {
+                y: area.y + area.height / 2,
+                height: area.height.min(1),
+                ..area
+            };
+            let message = Paragraph::new(Span::styled(text, dim())).alignment(Alignment::Center);
+            frame.render_widget(message, row);
+            return;
+        }
+        let reordering = matches!(app.mode, Mode::Reorder { .. });
+        let items = tasks.iter().enumerate().map(|(index, task)| {
+            ListItem::new(task_lines(task, index == cursor, reordering, width))
+        });
+        let offset = match app.view {
+            View::History => &app.history_offset,
+            _ => &app.main_offset,
+        };
+        (items.collect(), offset)
+    };
 
     // The scroll position is remembered between frames so that the list only
     // scrolls when the cursor would otherwise leave the screen.
-    let offset = match app.view {
-        View::Main => &app.main_offset,
-        View::History => &app.history_offset,
-    };
     let mut state = ListState::default()
         .with_offset(offset.get())
         .with_selected(Some(cursor));
     frame.render_stateful_widget(List::new(items), area, &mut state);
     offset.set(state.offset());
+}
+
+/// One project as a single row: marker and name on the left, `counts` at
+/// the right edge.
+fn project_line(
+    project: &Project,
+    selected: bool,
+    current: bool,
+    counts: &str,
+    width: usize,
+) -> Line<'static> {
+    const CURRENT: &str = "  (current)";
+    let (glyph, glyph_style, name_style) = if selected {
+        (CURSOR_ON, accent(), bold())
+    } else {
+        (CURSOR_OFF, dim(), Style::new())
+    };
+    let note = if current { CURRENT } else { "" };
+    // Between the name and the counts: the note, a gap of two, and one
+    // column of margin at the right edge.
+    let fixed = INDENT + note.len() + 2 + counts.width() + 1;
+    let name = truncate(&one_line(&project.name), width.saturating_sub(fixed).max(1));
+    let gap = width.saturating_sub(fixed + name.width()) + 2;
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(glyph, glyph_style),
+        Span::raw("  "),
+        Span::styled(name, name_style),
+        Span::styled(note, dim()),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(counts.to_string(), dim()),
+    ])
 }
 
 /// One task as at most two rows: marker + title, then a capped description.
@@ -226,33 +327,46 @@ fn task_lines(task: &Task, selected: bool, reordering: bool, width: usize) -> Ve
     lines
 }
 
-/// Lays the commands out as "Label (key)", wrapping onto more rows when the
-/// terminal is too narrow for one.
-fn footer_lines(commands: &[Command], width: usize, dimmed: bool) -> Vec<Line<'static>> {
+/// Lays the commands out as "Label (key)". They share one row when the
+/// terminal is wide enough for all of them. Otherwise every group starts a
+/// row of its own, and a group that is still too wide wraps.
+fn footer_lines(groups: &[&[Command]], width: usize, dimmed: bool) -> Vec<Line<'static>> {
     let (label_style, key_style) = if dimmed {
         (dim(), dim())
     } else {
         (Style::new(), accent())
     };
+    let command_width = |(label, key): &Command| label.len() + key.len() + 3;
+    // One column of margin, then the commands with two spaces between them.
+    let one_row: usize = groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|command| command_width(command) + 2)
+        .sum();
+    let fits_one_row = one_row.saturating_sub(1) <= width;
+
     let mut lines = Vec::new();
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1;
-    for (label, key) in commands {
-        let command_width = label.len() + key.len() + 3;
-        let line_started = used > 1;
-        if line_started && used + 2 + command_width > width {
-            lines.push(Line::from(std::mem::replace(
-                &mut spans,
-                vec![Span::raw(" ")],
-            )));
-            used = 1;
-        } else if line_started {
-            spans.push(Span::raw("  "));
-            used += 2;
+    for (group_index, group) in groups.iter().enumerate() {
+        for (index, command) in group.iter().enumerate() {
+            let (label, key) = command;
+            let line_started = used > 1;
+            let new_group = !fits_one_row && index == 0 && group_index > 0;
+            if line_started && (new_group || used + 2 + command_width(command) > width) {
+                lines.push(Line::from(std::mem::replace(
+                    &mut spans,
+                    vec![Span::raw(" ")],
+                )));
+                used = 1;
+            } else if line_started {
+                spans.push(Span::raw("  "));
+                used += 2;
+            }
+            spans.push(Span::styled(*label, label_style));
+            spans.push(Span::styled(format!(" ({key})"), key_style));
+            used += command_width(command);
         }
-        spans.push(Span::styled(*label, label_style));
-        spans.push(Span::styled(format!(" ({key})"), key_style));
-        used += command_width;
     }
     lines.push(Line::from(spans));
     lines
@@ -389,12 +503,14 @@ fn draw_form(frame: &mut Frame, form: &Form, target: FormTarget, area: Rect) {
     clear_popup(frame, popup);
     frame.render_widget(block, popup);
 
-    let [title_area, description_area, message_area] = Layout::vertical([
+    let [title_area, description_area, project_area, message_area] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(3),
         Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .areas(inner);
+    draw_project_choice(frame, form, project_area);
     draw_field(
         frame,
         "Title",
@@ -414,6 +530,114 @@ fn draw_form(frame: &mut Frame, form: &Form, target: FormTarget, area: Rect) {
         let style = Style::new().fg(Color::Red);
         frame.render_widget(Paragraph::new(Span::styled(text, style)), message_area);
     }
+}
+
+/// The form's Project row: the chosen project, between arrows when there
+/// are others to choose from.
+fn draw_project_choice(frame: &mut Frame, form: &Form, area: Rect) {
+    const LABEL: &str = "Project";
+    let focused = form.focus == Field::Project;
+    let (label_style, arrow_style, name_style) = if focused {
+        (accent().add_modifier(Modifier::BOLD), accent(), bold())
+    } else {
+        (dim(), dim(), Style::new())
+    };
+    // The label lines up with the text inside the boxes above it.
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(LABEL, label_style),
+        Span::raw("  "),
+    ];
+    // Margin, label, gap and both arrows.
+    let room = (area.width as usize).saturating_sub(LABEL.len() + 7);
+    let name = truncate(&one_line(form.project_name()), room.max(1));
+    if form.has_project_choice() {
+        spans.push(Span::styled("< ", arrow_style));
+        spans.push(Span::styled(name, name_style));
+        spans.push(Span::styled(" >", arrow_style));
+    } else {
+        spans.push(Span::styled(name, name_style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The popup that asks for a project name.
+fn draw_project_name(
+    frame: &mut Frame,
+    input: &NameInput,
+    target: NameTarget,
+    error: Option<&str>,
+    area: Rect,
+) {
+    let (title, hints) = match target {
+        NameTarget::First => (" First project ", [("Enter", "create"), ("Esc", "quit")]),
+        NameTarget::New => (" New project ", [("Enter", "create"), ("Esc", "cancel")]),
+        NameTarget::Rename(_) => (" Rename project ", [("Enter", "save"), ("Esc", "cancel")]),
+    };
+    let popup = centered(area, popup_width(area).min(60), 6);
+    let block = popup_block(title, &hints);
+    let inner = block.inner(popup);
+    clear_popup(frame, popup);
+    frame.render_widget(block, popup);
+
+    let [field_area, message_area] =
+        Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).areas(inner);
+    draw_field(frame, "Name", &input.area, true, field_area);
+
+    let room = message_area.width as usize;
+    let message = match (error, target) {
+        (Some(error), _) => Span::styled(truncate(error, room), Style::new().fg(Color::Red)),
+        (None, NameTarget::First) => {
+            let note = format!("Leave empty to call it {DEFAULT_PROJECT}");
+            Span::styled(truncate(&note, room), dim())
+        }
+        (None, _) => return,
+    };
+    frame.render_widget(Paragraph::new(message), message_area);
+}
+
+/// The popup for switching to another project: a filter and the projects
+/// that match it.
+fn draw_picker(frame: &mut Frame, app: &App, filter: &NameInput, cursor: usize, area: Rect) {
+    let matches = app.matching_projects(&filter.text());
+    // Borders and the filter take five rows. The height follows the number
+    // of projects, not of matches, so that it holds still while typing.
+    let rows = app.projects.len().clamp(1, 10) as u16;
+    let height = (rows + 5).min(area.height.saturating_sub(2));
+    let popup = centered(area, popup_width(area).min(60), height);
+    let block = popup_block(
+        " Switch project ",
+        &[("Enter", "switch"), ("Esc", "cancel")],
+    );
+    let inner = block.inner(popup);
+    clear_popup(frame, popup);
+    frame.render_widget(block, popup);
+
+    let [filter_area, list_area] =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(inner);
+    draw_field(frame, "Filter", &filter.area, true, filter_area);
+
+    if matches.is_empty() {
+        let message = Paragraph::new(Span::styled("No project matches", dim()));
+        frame.render_widget(message.alignment(Alignment::Center), list_area);
+        return;
+    }
+    let cursor = cursor.min(matches.len() - 1);
+    let current = app.project().map(|project| project.id);
+    let width = list_area.width as usize;
+    let items = matches.iter().enumerate().map(|(index, project)| {
+        let counts = format!("{} open", project.open);
+        let is_current = Some(project.id) == current;
+        ListItem::new(project_line(
+            project,
+            index == cursor,
+            is_current,
+            &counts,
+            width,
+        ))
+    });
+    let mut state = ListState::default().with_selected(Some(cursor));
+    frame.render_stateful_widget(List::new(items.collect::<Vec<_>>()), list_area, &mut state);
 }
 
 fn draw_field(frame: &mut Frame, label: &'static str, text: &TextArea, focused: bool, area: Rect) {
@@ -523,7 +747,7 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
 
     use super::*;
-    use crate::app::tests::{app_with, ctrl, key, press};
+    use crate::app::tests::{add_project, app_with, ctrl, fresh_app, key, press, switch_to};
 
     /// Draws the app into an off-screen terminal and returns its rows as text.
     fn render(app: &App, width: u16, height: u16) -> Vec<String> {
@@ -572,8 +796,9 @@ mod tests {
         add(&mut app, "Buy milk", &["Two liters"]);
 
         let rows = render(&app, 80, 24);
-        // View name on the left, count on the right with a one-column margin.
-        assert_eq!(rows[0], format!("{:<73}3 open", " termido  Main"));
+        // Project and view on the left, count on the right with a one-column
+        // margin.
+        assert_eq!(rows[0], format!("{:<73}3 open", " termido  Work / Main"));
         assert_eq!(rows[0].width(), 79);
         assert_eq!(rows[1], " ●  Buy milk");
         assert_eq!(rows[2], "    Two liters");
@@ -610,13 +835,22 @@ mod tests {
     }
 
     #[test]
-    fn footer_lists_main_commands_and_fills_the_last_row() {
+    fn footer_lists_main_commands_at_the_bottom() {
         let app = app_with(&["a"]);
+        // Too many for one row of 80 columns: the shared commands get their own.
         let rows = render(&app, 80, 24);
         assert_eq!(
-            rows[23],
-            " New (n)  Details (d)  Done (x)  Remove (r)  Reorder (o)  History (h)  Quit (q)"
+            rows[22],
+            " New (n)  Details (d)  Done (x)  Remove (r)  Reorder (o)  History (h)"
         );
+        assert_eq!(rows[23], " Switch (p)  Projects (P)  Quit (q)");
+
+        // One row as soon as they all fit, and not a column earlier.
+        let one_row = " New (n)  Details (d)  Done (x)  Remove (r)  Reorder (o)  History (h)  \
+                       Switch (p)  Projects (P)  Quit (q)";
+        assert_eq!(one_row.len(), 105);
+        assert_eq!(render(&app, 105, 24)[23], one_row);
+        assert_eq!(render(&app, 104, 24)[23], rows[23]);
     }
 
     #[test]
@@ -624,14 +858,17 @@ mod tests {
         let mut app = app_with(&["a", "b"]);
         press(&mut app, "xh");
         let rows = render(&app, 80, 24);
-        assert!(rows[0].starts_with(" termido  History"));
+        assert!(rows[0].starts_with(" termido  Work / History"));
         assert!(rows[0].ends_with("1 done"));
+        assert_eq!(rows[22], " Details (d)  Reopen (x)  Remove (r)  Main (m)");
+        assert_eq!(rows[23], " Switch (p)  Projects (P)  Quit (q)");
         assert_eq!(
-            rows[23],
-            " Details (d)  Reopen (x)  Remove (r)  Main (m)  Quit (q)"
+            render(&app, 82, 24)[23],
+            " Details (d)  Reopen (x)  Remove (r)  Main (m)  Switch (p)  Projects (P)  Quit (q)"
         );
-        assert!(!rows[23].contains("History (h)"));
-        assert!(!rows[23].contains("New (n)"));
+        let footer = rows[22..].join(" ");
+        assert!(!footer.contains("History (h)"));
+        assert!(!footer.contains("New (n)"));
         // " ●  a" on the left, "YYYY-MM-DD" at the right edge.
         assert!(rows[1].starts_with(" ●  a"));
         let date = rows[1].rsplit(' ').next().unwrap();
@@ -644,7 +881,8 @@ mod tests {
         let app = app_with(&["a"]);
         let rows = render(&app, 40, 12);
         let footer = rows[9..].join(" ");
-        for (label, command_key) in MAIN_COMMANDS {
+        assert_eq!(rows[8], "", "three rows are enough");
+        for (label, command_key) in MAIN_COMMANDS.iter().chain(SHARED_COMMANDS) {
             assert!(
                 footer.contains(&format!("{label} ({command_key})")),
                 "{footer}"
@@ -658,7 +896,7 @@ mod tests {
         let mut app = app_with(&["a", "b"]);
         press(&mut app, "o");
         let rows = render(&app, 80, 24);
-        assert!(rows[0].starts_with(" termido  Reorder"));
+        assert!(rows[0].starts_with(" termido  Work / Reorder"));
         assert_eq!(rows[23], " Move (up/down)  Save (enter)  Cancel (esc)");
     }
 
@@ -835,6 +1073,32 @@ mod tests {
         press(&mut app, "xh");
         screens.push(render(&app, 80, 24));
 
+        // The project screens: picker, Projects view and its popups.
+        add_project(&mut app, "Home", &["h1"]);
+        for keys in ["p", "h"] {
+            press(&mut app, keys);
+            screens.push(render(&app, 80, 24));
+        }
+        app.handle_key(key(KeyCode::Esc));
+        for keys in ["P", "n", "x"] {
+            press(&mut app, keys);
+            screens.push(render(&app, 80, 24));
+        }
+        app.handle_key(key(KeyCode::Esc));
+        for keys in ["e", "k"] {
+            press(&mut app, keys);
+            screens.push(render(&app, 80, 24));
+        }
+        app.handle_key(key(KeyCode::Esc));
+        press(&mut app, "r");
+        assert!(matches!(
+            app.mode,
+            Mode::Confirm(Confirm::RemoveProject { .. })
+        ));
+        screens.push(render(&app, 80, 24));
+        screens.push(render(&fresh_app(), 80, 24));
+        assert_eq!(screens.len(), 17);
+
         for ch in screens.iter().flatten().flat_map(|row| row.chars()) {
             let code = ch as u32;
             let emoji = (0x1F000..=0x1FAFF).contains(&code)
@@ -896,6 +1160,35 @@ mod tests {
             press(&mut app, "n");
             assert!(matches!(app.mode, Mode::List));
         }
+
+        // The project popups, over the same list and over the Projects view
+        // with names of double-width characters.
+        for prefix in ["", "a"] {
+            add_project(&mut app, &format!("{prefix}{}", "日本語".repeat(13)), &[]);
+        }
+        for width in [60, 61, 80, 81] {
+            press(&mut app, "p");
+            assert!(matches!(app.mode, Mode::Picker { .. }));
+            assert_wide_characters_are_whole(&app, width);
+            app.handle_key(key(KeyCode::Esc));
+
+            press(&mut app, "P");
+            assert_wide_characters_are_whole(&app, width);
+            for keys in ["n", "e"] {
+                press(&mut app, keys);
+                assert!(matches!(app.mode, Mode::ProjectName { .. }));
+                assert_wide_characters_are_whole(&app, width);
+                app.handle_key(key(KeyCode::Esc));
+            }
+            press(&mut app, "r");
+            assert!(matches!(
+                app.mode,
+                Mode::Confirm(Confirm::RemoveProject { .. })
+            ));
+            assert_wide_characters_are_whole(&app, width);
+            press(&mut app, "nm");
+            assert_eq!(app.view, View::Main);
+        }
     }
 
     /// A double-width character owns the column after it. If something else
@@ -924,6 +1217,235 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn first_start_shows_only_the_question() {
+        let mut app = fresh_app();
+        let rows = render(&app, 80, 24);
+        assert_eq!(rows[0], " termido");
+        assert!(has(&rows, " First project "));
+        assert!(has(&rows, "Name"));
+        // The placeholder is the name an empty answer gets.
+        assert_eq!(count(&rows, "Default"), 2);
+        assert!(has(&rows, "Leave empty to call it Default"));
+        assert!(has(&rows, "Enter create  Esc quit"));
+        assert!(!has(&rows, "No tasks yet"));
+        assert!(!has(&rows, CURSOR_ON));
+
+        press(&mut app, "Garden");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "Garden"));
+        assert_eq!(count(&rows, "Default"), 1, "the placeholder is gone");
+
+        app.handle_key(key(KeyCode::Enter));
+        let rows = render(&app, 80, 24);
+        assert_eq!(rows[0], format!("{:<73}0 open", " termido  Garden / Main"));
+        assert!(has(&rows, "No tasks yet. Press n to create one."));
+    }
+
+    #[test]
+    fn header_names_the_project_and_shortens_a_long_name() {
+        let mut app = app_with(&["a"]);
+        add_project(&mut app, &"Long name ".repeat(4), &["h1"]);
+        switch_to(&mut app, "long");
+        let rows = render(&app, 80, 24);
+        assert!(
+            rows[0].starts_with(" termido  Long name Long name Long name Long name / Main"),
+            "{:?}",
+            rows[0]
+        );
+
+        press(&mut app, "xh");
+        let rows = render(&app, MIN_WIDTH, 12);
+        assert!(rows[0].starts_with(" termido  Long name… / History"));
+        assert!(rows[0].ends_with(" 1 done"));
+        assert_eq!(rows[0].width(), (MIN_WIDTH - 1) as usize);
+    }
+
+    #[test]
+    fn projects_view_lists_projects_with_their_counts() {
+        let mut app = app_with(&["a", "b", "c"]);
+        press(&mut app, "x");
+        let home = ["h"; 12];
+        add_project(&mut app, "Home", &home);
+        add_project(&mut app, "Empty one", &[]);
+        press(&mut app, "P");
+
+        let rows = render(&app, 80, 24);
+        assert_eq!(rows[0], format!("{:<69}3 projects", " termido  Projects"));
+        assert_eq!(rows[1], format!("{:<64} 0 open  0 done", " ○  Empty one"));
+        assert_eq!(rows[2], format!("{:<64}12 open  0 done", " ○  Home"));
+        assert_eq!(
+            rows[3],
+            format!("{:<64} 2 open  1 done", " ●  Work  (current)")
+        );
+        assert_eq!(rows[4], "");
+        assert!(rows[1..4].iter().all(|row| row.width() == 79));
+        assert_eq!(
+            rows[23],
+            " New (n)  Rename (e)  Remove (r)  Open (enter)  Main (m)  Quit (q)"
+        );
+        assert_eq!(count(&rows, CURSOR_ON), 1);
+        assert_eq!(count(&rows, CURSOR_OFF), 2);
+
+        // The cursor moves; "(current)" stays with the open project.
+        press(&mut app, "k");
+        let rows = render(&app, 80, 24);
+        assert!(rows[2].starts_with(" ●  Home"));
+        assert!(rows[3].starts_with(" ○  Work  (current)"));
+
+        let mut app = app_with(&[]);
+        press(&mut app, "P");
+        assert!(render(&app, 80, 24)[0].ends_with(" 1 project"));
+    }
+
+    #[test]
+    fn projects_view_fits_a_narrow_terminal() {
+        let mut app = app_with(&["a"]);
+        add_project(&mut app, &"x".repeat(40), &["h1"]);
+        press(&mut app, "P");
+        let rows = render(&app, MIN_WIDTH, 12);
+        assert!(rows.iter().all(|row| row.width() <= MIN_WIDTH as usize));
+        assert_eq!(rows[1], " ●  Work  (current)      1 open  0 done");
+        assert_eq!(rows[2], format!(" ○  {}…  1 open  0 done", "x".repeat(18)));
+    }
+
+    #[test]
+    fn project_name_popups() {
+        let mut app = app_with(&[]);
+        add_project(&mut app, "Home", &[]);
+        press(&mut app, "Pn");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, " New project "));
+        assert!(has(&rows, "Project name"), "placeholder");
+        assert!(has(&rows, "Enter create  Esc cancel"));
+
+        press(&mut app, "home");
+        app.handle_key(key(KeyCode::Enter));
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "There is already a project named \"Home\""));
+        app.handle_key(key(KeyCode::Esc));
+
+        press(&mut app, "e");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, " Rename project "));
+        assert!(has(&rows, "Enter save  Esc cancel"));
+        // In the list behind the popup and in the popup's field.
+        assert_eq!(count(&rows, "Work"), 2);
+
+        // All of it fits the smallest terminal.
+        let rows = render(&app, MIN_WIDTH, MIN_HEIGHT);
+        assert!(has(&rows, " Rename project "));
+        assert!(has(&rows, "Enter save  Esc cancel"));
+        assert!(has(&rows, "│Work"));
+    }
+
+    #[test]
+    fn picker_lists_the_projects_that_match() {
+        let mut app = app_with(&["a", "b"]);
+        add_project(&mut app, "Home", &["h1"]);
+        add_project(&mut app, "Workshop", &[]);
+        press(&mut app, "p");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, " Switch project "));
+        assert!(has(&rows, "Filter"));
+        assert!(has(&rows, "Type to filter"));
+        assert!(has(&rows, "Enter switch  Esc cancel"));
+        assert!(has(&rows, "○  Home"));
+        assert!(has(&rows, "●  Work  (current)"));
+        assert!(has(&rows, "○  Workshop"));
+        assert!(has(&rows, "2 open"));
+        // The task list behind the popup is dimmed, not replaced.
+        assert!(rows[0].starts_with(" termido  Work / Main"));
+
+        press(&mut app, "sho");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "●  Workshop"));
+        assert!(!has(&rows, "Home"));
+        assert!(!has(&rows, "(current)"));
+
+        press(&mut app, "zz");
+        assert!(has(&render(&app, 80, 24), "No project matches"));
+    }
+
+    #[test]
+    fn picker_scrolls_and_fits_the_smallest_terminal() {
+        let mut app = app_with(&[]);
+        for n in 1..=30 {
+            add_project(&mut app, &format!("Project {n:02}"), &[]);
+        }
+        press(&mut app, "p");
+        let rows = render(&app, 80, 24);
+        // "Work" sorts last and is the current project: scrolled into view.
+        assert!(has(&rows, "●  Work  (current)"));
+        assert_eq!(count(&rows, CURSOR_ON), 1);
+        assert_eq!(count(&rows, CURSOR_OFF), 9, "ten projects at a time");
+
+        for _ in 0..40 {
+            app.handle_key(key(KeyCode::Up));
+        }
+        assert!(has(&render(&app, 80, 24), "●  Project 01"));
+
+        let rows = render(&app, MIN_WIDTH, MIN_HEIGHT);
+        assert!(has(&rows, " Switch project "));
+        assert!(has(&rows, "Enter switch  Esc cancel"));
+        assert!(has(&rows, "●  Project 01"));
+    }
+
+    #[test]
+    fn form_shows_the_project_and_lets_it_be_changed() {
+        // With one project there is nothing to choose: no arrows.
+        let mut app = app_with(&["a"]);
+        press(&mut app, "n");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "Project  Work"));
+        assert!(!has(&rows, "< Work >"));
+        app.handle_key(key(KeyCode::Esc));
+
+        add_project(&mut app, "Home", &[]);
+        press(&mut app, "de");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, " Edit task "));
+        assert!(has(&rows, "Project  < Work >"));
+        app.handle_key(key(KeyCode::BackTab));
+        app.handle_key(key(KeyCode::Left));
+        assert!(has(&render(&app, 80, 24), "Project  < Home >"));
+
+        // The row is there on the smallest terminal too.
+        let rows = render(&app, MIN_WIDTH, MIN_HEIGHT);
+        assert!(has(&rows, "Project  < Home >"));
+        assert!(has(&rows, "Tab next  Ctrl+S save  Esc cancel"));
+    }
+
+    #[test]
+    fn remove_project_question_states_the_task_count() {
+        let mut app = app_with(&["a"]);
+        add_project(&mut app, "Home", &["h1", "h2"]);
+        add_project(&mut app, "Idle", &[]);
+        add_project(&mut app, "Solo", &["s1"]);
+        press(&mut app, "Pgr");
+        assert!(has(
+            &render(&app, 80, 24),
+            "Remove \"Home\" and its 2 tasks?"
+        ));
+        press(&mut app, "njr");
+        assert!(has(&render(&app, 80, 24), "Remove \"Idle\"?"));
+        press(&mut app, "njr");
+        assert!(has(
+            &render(&app, 80, 24),
+            "Remove \"Solo\" and its 1 task?"
+        ));
+
+        // On a narrow terminal the name is shortened, never the count.
+        press(&mut app, "n");
+        add_project(&mut app, "A project with a long name", &["1", "2", "3"]);
+        press(&mut app, "gr");
+        let rows = render(&app, MIN_WIDTH, 12);
+        assert!(
+            has(&rows, "Remove \"A pro…\" and its 3 tasks?"),
+            "{rows:#?}"
+        );
     }
 
     #[test]

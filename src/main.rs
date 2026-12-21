@@ -14,7 +14,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use crate::app::App;
-use crate::db::Store;
+use crate::db::{Project, Store};
 
 /// A full-screen todo list for the terminal.
 ///
@@ -22,9 +22,16 @@ use crate::db::Store;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Print the top N open tasks and exit (all of them if N is left out)
+    /// Print N open tasks and exit (all of them if N is left out)
+    ///
+    /// Lists the newest tasks of all projects as "project - title". With
+    /// --project, lists the top tasks of that project, in its own order.
     #[arg(short, long, value_name = "N")]
     list: Option<Option<usize>>,
+
+    /// Open the app in this project, or limit --list to it
+    #[arg(short, long, value_name = "NAME")]
+    project: Option<String>,
 
     /// Use this database file instead of the default one
     #[arg(long, value_name = "PATH")]
@@ -38,9 +45,14 @@ fn main() -> Result<()> {
         None => default_db_path()?,
     };
     let store = Store::open(&path)?;
+    let project = match &args.project {
+        Some(name) => Some(find_project(&store, name)?),
+        None => None,
+    };
 
     if let Some(limit) = args.list {
-        return match cli::print_list(&store, limit, &mut io::stdout().lock()) {
+        let mut out = io::stdout().lock();
+        return match cli::print_list(&store, limit, project.as_ref(), &mut out) {
             // The reader went away (`termido -l | head -1`): not an error.
             Err(error) if is_broken_pipe(&error) => Ok(()),
             result => result,
@@ -50,7 +62,7 @@ fn main() -> Result<()> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         bail!("termido needs an interactive terminal; use `termido -l` to print tasks");
     }
-    let mut app = App::new(store)?;
+    let mut app = App::new(store, project.map(|project| project.id))?;
     let mut terminal = ratatui::try_init().context("cannot set up the terminal")?;
     let result = run(&mut terminal, &mut app);
     ratatui::restore();
@@ -65,13 +77,36 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         if let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            // A task takes up to two rows; header and footer take two more.
+            // A task takes up to two rows; the header and the commands
+            // take about three more.
             let height = terminal.size()?.height as usize;
-            app.page = (height.saturating_sub(2) / 2).max(1);
+            app.page = (height.saturating_sub(3) / 2).max(1);
             app.handle_key(key);
         }
     }
     Ok(())
+}
+
+/// The project that `--project NAME` names; the name is matched ignoring case.
+fn find_project(store: &Store, name: &str) -> Result<Project> {
+    if let Some(project) = store.project_by_name(name)? {
+        return Ok(project);
+    }
+    let name = cli::clean(name);
+    let existing: Vec<String> = store
+        .list_projects()?
+        .iter()
+        .map(|project| cli::clean(&project.name))
+        .collect();
+    if existing.is_empty() {
+        bail!(
+            "there is no project named \"{name}\": no project exists yet, run termido to create one"
+        );
+    }
+    bail!(
+        "there is no project named \"{name}\"; the projects are: {}",
+        existing.join(", ")
+    );
 }
 
 fn default_db_path() -> Result<PathBuf> {
