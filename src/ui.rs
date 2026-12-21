@@ -1,0 +1,961 @@
+//! Rendering. Reads the app state and draws it; never changes tasks.
+
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragraph};
+use ratatui_textarea::TextArea;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::app::{App, Confirm, FormTarget, Mode, View};
+use crate::db::Task;
+use crate::form::{Field, Form};
+
+/// Marks the row the cursor is on.
+pub const CURSOR_ON: &str = "●";
+/// Marks every other row.
+pub const CURSOR_OFF: &str = "○";
+
+pub const MIN_WIDTH: u16 = 40;
+pub const MIN_HEIGHT: u16 = 10;
+
+const ACCENT: Color = Color::Cyan;
+/// Columns in front of a title: margin, cursor glyph, two spaces.
+const INDENT: usize = 4;
+
+type Command = (&'static str, &'static str);
+
+const MAIN_COMMANDS: &[Command] = &[
+    ("New", "n"),
+    ("Details", "d"),
+    ("Done", "x"),
+    ("Remove", "r"),
+    ("Reorder", "o"),
+    ("History", "h"),
+    ("Quit", "q"),
+];
+const HISTORY_COMMANDS: &[Command] = &[
+    ("Details", "d"),
+    ("Reopen", "x"),
+    ("Remove", "r"),
+    ("Main", "m"),
+    ("Quit", "q"),
+];
+const REORDER_COMMANDS: &[Command] = &[("Move", "up/down"), ("Save", "enter"), ("Cancel", "esc")];
+
+fn dim() -> Style {
+    Style::new().add_modifier(Modifier::DIM)
+}
+
+fn bold() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+fn accent() -> Style {
+    Style::new().fg(ACCENT)
+}
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let row = Rect {
+            y: area.y + area.height / 2,
+            height: area.height.min(1),
+            ..area
+        };
+        let message = Paragraph::new("Terminal too small").alignment(Alignment::Center);
+        frame.render_widget(message, row);
+        return;
+    }
+
+    let commands = match (&app.mode, app.view) {
+        (Mode::Reorder { .. }, _) => REORDER_COMMANDS,
+        (_, View::Main) => MAIN_COMMANDS,
+        (_, View::History) => HISTORY_COMMANDS,
+    };
+    // While a popup is open the list commands are inactive, so they are dimmed.
+    let popup_open = !matches!(app.mode, Mode::List | Mode::Reorder { .. });
+    let footer = footer_lines(commands, area.width as usize, popup_open);
+
+    let [header_area, list_area, footer_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(footer.len() as u16),
+    ])
+    .areas(area);
+
+    draw_header(frame, app, header_area);
+    draw_list(frame, app, list_area);
+    frame.render_widget(Paragraph::new(footer), footer_area);
+
+    match &app.mode {
+        Mode::List | Mode::Reorder { .. } => {}
+        Mode::Details { id, scroll } => draw_details(frame, app, *id, *scroll, area),
+        Mode::Form { form, target } => draw_form(frame, form, *target, area),
+        Mode::Confirm(Confirm::Remove { title, .. }) => {
+            // Leave room for the popup frame and the words around the title.
+            let room = (area.width as usize).saturating_sub(24);
+            let question = format!("Remove \"{}\"?", truncate(&one_line(title), room));
+            draw_confirm(frame, &question, area);
+        }
+        Mode::Confirm(Confirm::Discard { form, target }) => {
+            draw_form(frame, form, *target, area);
+            draw_confirm(frame, "Discard changes?", area);
+        }
+    }
+}
+
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(error) = &app.error {
+        let text = truncate(&format!(" Error: {}", one_line(error)), area.width as usize);
+        let style = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+        frame.render_widget(Paragraph::new(text).style(style), area);
+        return;
+    }
+
+    let name = match (&app.mode, app.view) {
+        (Mode::Reorder { .. }, _) => "Reorder",
+        (_, View::Main) => "Main",
+        (_, View::History) => "History",
+    };
+    let count = match app.view {
+        View::Main => format!("{} open", app.open.len()),
+        View::History => format!("{} done", app.done.len()),
+    };
+    let [left, right] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(count.len() as u16 + 1),
+    ])
+    .areas(area);
+
+    let title = Line::from(vec![
+        Span::styled(" termido", bold()),
+        Span::raw("  "),
+        Span::styled(name, accent()),
+    ]);
+    frame.render_widget(Paragraph::new(title), left);
+    frame.render_widget(Paragraph::new(Span::styled(count, dim())), right);
+}
+
+fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
+    let tasks = app.tasks();
+    if tasks.is_empty() {
+        let text = match app.view {
+            View::Main => "No tasks yet. Press n to create one.",
+            View::History => "Nothing completed yet.",
+        };
+        let row = Rect {
+            y: area.y + area.height / 2,
+            height: area.height.min(1),
+            ..area
+        };
+        let message = Paragraph::new(Span::styled(text, dim())).alignment(Alignment::Center);
+        frame.render_widget(message, row);
+        return;
+    }
+
+    let cursor = app.cursor();
+    let reordering = matches!(app.mode, Mode::Reorder { .. });
+    let width = area.width as usize;
+    let items: Vec<ListItem> = tasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| ListItem::new(task_lines(task, index == cursor, reordering, width)))
+        .collect();
+
+    // The scroll position is remembered between frames so that the list only
+    // scrolls when the cursor would otherwise leave the screen.
+    let offset = match app.view {
+        View::Main => &app.main_offset,
+        View::History => &app.history_offset,
+    };
+    let mut state = ListState::default()
+        .with_offset(offset.get())
+        .with_selected(Some(cursor));
+    frame.render_stateful_widget(List::new(items), area, &mut state);
+    offset.set(state.offset());
+}
+
+/// One task as at most two rows: marker + title, then a capped description.
+fn task_lines(task: &Task, selected: bool, reordering: bool, width: usize) -> Vec<Line<'static>> {
+    let (glyph, glyph_style) = if selected {
+        (CURSOR_ON, accent())
+    } else {
+        (CURSOR_OFF, dim())
+    };
+    let title_style = match (selected, reordering) {
+        (true, true) => bold().add_modifier(Modifier::REVERSED),
+        (true, false) => bold(),
+        (false, _) => Style::new(),
+    };
+
+    // History rows show the completion date at the right edge.
+    let date = task
+        .completed
+        .as_deref()
+        .map(|stamp| stamp.get(..10).unwrap_or(stamp).to_string());
+    let date_room = date.as_ref().map_or(0, |d| d.width() + 2);
+    let title = truncate(
+        &one_line(&task.title),
+        width.saturating_sub(INDENT + date_room + 1),
+    );
+
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(glyph, glyph_style),
+        Span::raw("  "),
+    ];
+    let title_width = title.width();
+    spans.push(Span::styled(title, title_style));
+    if let Some(date) = date {
+        let gap = width.saturating_sub(INDENT + title_width + date.width() + 1);
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(date, dim()));
+    }
+    let mut lines = vec![Line::from(spans)];
+
+    let preview = one_line(&task.description);
+    if !preview.is_empty() {
+        let preview = truncate(&preview, width.saturating_sub(INDENT + 1));
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat(INDENT)),
+            Span::styled(preview, dim()),
+        ]));
+    }
+    lines
+}
+
+/// Lays the commands out as "Label (key)", wrapping onto more rows when the
+/// terminal is too narrow for one.
+fn footer_lines(commands: &[Command], width: usize, dimmed: bool) -> Vec<Line<'static>> {
+    let (label_style, key_style) = if dimmed {
+        (dim(), dim())
+    } else {
+        (Style::new(), accent())
+    };
+    let mut lines = Vec::new();
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1;
+    for (label, key) in commands {
+        let command_width = label.len() + key.len() + 3;
+        let line_started = used > 1;
+        if line_started && used + 2 + command_width > width {
+            lines.push(Line::from(std::mem::replace(
+                &mut spans,
+                vec![Span::raw(" ")],
+            )));
+            used = 1;
+        } else if line_started {
+            spans.push(Span::raw("  "));
+            used += 2;
+        }
+        spans.push(Span::styled(*label, label_style));
+        spans.push(Span::styled(format!(" ({key})"), key_style));
+        used += command_width;
+    }
+    lines.push(Line::from(spans));
+    lines
+}
+
+fn popup_width(area: Rect) -> u16 {
+    (area.width * 7 / 10)
+        .clamp(46, 80)
+        .min(area.width.saturating_sub(2))
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Empties the area a popup is about to be drawn in.
+///
+/// A double-width character that starts in the column just left of the popup
+/// reaches one column into it, and the terminal would draw it over the
+/// popup's border. Such a character is blanked as well.
+fn clear_popup(frame: &mut Frame, popup: Rect) {
+    frame.render_widget(Clear, popup);
+    let Some(left) = popup.x.checked_sub(1) else {
+        return;
+    };
+    let buffer = frame.buffer_mut();
+    for y in popup.top()..popup.bottom() {
+        if let Some(cell) = buffer.cell_mut((left, y))
+            && cell.symbol().width() > 1
+        {
+            cell.set_symbol(" ");
+        }
+    }
+}
+
+/// A bordered popup frame with its key hints on the bottom border.
+fn popup_block(title: &'static str, hints: &[(&'static str, &'static str)]) -> Block<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    for (index, (key, action)) in hints.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(*key, accent()));
+        spans.push(Span::raw(format!(" {action}")));
+    }
+    spans.push(Span::raw(" "));
+    Block::bordered()
+        .title(Span::styled(title, bold()))
+        .title_bottom(Line::from(spans).right_aligned())
+        .padding(Padding::horizontal(1))
+}
+
+fn draw_details(frame: &mut Frame, app: &App, id: i64, scroll: u16, area: Rect) {
+    let Some(task) = app.task(id) else {
+        return;
+    };
+    let width = popup_width(area);
+    // Two border columns and one column of padding on each side.
+    let text_width = width.saturating_sub(4) as usize;
+
+    let mut lines: Vec<Line> = wrap_text(&task.title, text_width)
+        .into_iter()
+        .map(|line| Line::styled(line, bold()))
+        .collect();
+    lines.push(Line::default());
+    if task.description.trim().is_empty() {
+        lines.push(Line::styled("No description", dim()));
+    } else {
+        lines.extend(
+            wrap_text(&task.description, text_width)
+                .into_iter()
+                .map(Line::from),
+        );
+    }
+
+    // Rows that are not content: two borders, a spacer and the dates.
+    const CHROME: u16 = 4;
+    let height = (lines.len() as u16 + CHROME)
+        .max(8)
+        .min(area.height.saturating_sub(2));
+    let popup = centered(area, width, height);
+    let max_scroll = (lines.len() as u16).saturating_sub(height.saturating_sub(CHROME));
+    // Tell the key handler how far this popup can scroll.
+    app.details_max_scroll.set(max_scroll);
+    let scroll = scroll.min(max_scroll);
+
+    let mut hints = vec![("e", "edit"), ("Esc", "close")];
+    if max_scroll > 0 {
+        hints.insert(0, ("j/k", "scroll"));
+    }
+    let block = popup_block(" Details ", &hints);
+    let inner = block.inner(popup);
+    clear_popup(frame, popup);
+    frame.render_widget(block, popup);
+
+    let [content_area, spacer_area, dates_area] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content_area);
+    if scroll < max_scroll {
+        let more = Paragraph::new(Span::styled("-- more --", dim())).alignment(Alignment::Center);
+        frame.render_widget(more, spacer_area);
+    }
+
+    let mut dates = format!("Created {}", task.created);
+    if let Some(completed) = &task.completed {
+        dates.push_str(&format!("   Completed {completed}"));
+    }
+    let dates = truncate(&dates, dates_area.width as usize);
+    frame.render_widget(Paragraph::new(Span::styled(dates, dim())), dates_area);
+}
+
+fn draw_form(frame: &mut Frame, form: &Form, target: FormTarget, area: Rect) {
+    let popup = centered(area, popup_width(area), 16);
+    let title = match target {
+        FormTarget::New => " New task ",
+        FormTarget::Edit(_) => " Edit task ",
+    };
+    let block = popup_block(
+        title,
+        &[("Tab", "next"), ("Ctrl+S", "save"), ("Esc", "cancel")],
+    );
+    let inner = block.inner(popup);
+    clear_popup(frame, popup);
+    frame.render_widget(block, popup);
+
+    let [title_area, description_area, message_area] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    draw_field(
+        frame,
+        "Title",
+        &form.title,
+        form.focus == Field::Title,
+        title_area,
+    );
+    draw_field(
+        frame,
+        "Description",
+        &form.description,
+        form.focus == Field::Description,
+        description_area,
+    );
+    if let Some(error) = &form.error {
+        let text = truncate(error, message_area.width as usize);
+        let style = Style::new().fg(Color::Red);
+        frame.render_widget(Paragraph::new(Span::styled(text, style)), message_area);
+    }
+}
+
+fn draw_field(frame: &mut Frame, label: &'static str, text: &TextArea, focused: bool, area: Rect) {
+    let (border, label_style) = if focused {
+        (accent(), accent().add_modifier(Modifier::BOLD))
+    } else {
+        (dim(), dim())
+    };
+    let block = Block::bordered()
+        .border_style(border)
+        .title(Span::styled(label, label_style));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(text, inner);
+}
+
+fn draw_confirm(frame: &mut Frame, question: &str, area: Rect) {
+    let width = (question.width() as u16 + 6).clamp(30, area.width.saturating_sub(4));
+    let popup = centered(area, width, 5);
+    let block = popup_block(" Confirm ", &[("y", "yes"), ("n", "no")]);
+    let inner = block.inner(popup);
+    clear_popup(frame, popup);
+    frame.render_widget(block, popup);
+
+    let row = Rect {
+        y: inner.y + inner.height / 2,
+        height: inner.height.min(1),
+        ..inner
+    };
+    let text = truncate(question, inner.width as usize);
+    frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), row);
+}
+
+/// Folds line breaks, tabs and repeated spaces into single spaces.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Shortens `text` to at most `max_width` terminal columns, ending in an
+/// ellipsis when something was cut.
+pub fn truncate(text: &str, max_width: usize) -> String {
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let char_width = ch.width().unwrap_or(0);
+        if used + char_width > max_width - 1 {
+            break;
+        }
+        out.push(ch);
+        used += char_width;
+    }
+    let mut out = out.trim_end().to_string();
+    out.push('…');
+    out
+}
+
+/// Word-wraps `text` to `width` columns, keeping its own line breaks and
+/// splitting words that are longer than a whole row.
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    for paragraph in text.lines() {
+        let paragraph = paragraph.replace('\t', "    ");
+        let mut row = String::new();
+        let mut at_row_start = true;
+        for word in paragraph.split(' ') {
+            let candidate_width = row.width() + usize::from(!at_row_start) + word.width();
+            if candidate_width <= width {
+                if !at_row_start {
+                    row.push(' ');
+                }
+                row.push_str(word);
+                at_row_start = false;
+                continue;
+            }
+            if !at_row_start {
+                rows.push(std::mem::take(&mut row));
+            }
+            // The word starts a new row; break it up if it is wider than one.
+            let mut row_width = 0;
+            for ch in word.chars() {
+                let char_width = ch.width().unwrap_or(0);
+                if row_width + char_width > width && !row.is_empty() {
+                    rows.push(std::mem::take(&mut row));
+                    row_width = 0;
+                }
+                row.push(ch);
+                row_width += char_width;
+            }
+            at_row_start = false;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::*;
+    use crate::app::tests::{app_with, ctrl, key, press};
+
+    /// Draws the app into an off-screen terminal and returns its rows as text.
+    fn render(app: &App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn count(rows: &[String], needle: &str) -> usize {
+        rows.iter().map(|row| row.matches(needle).count()).sum()
+    }
+
+    fn has(rows: &[String], needle: &str) -> bool {
+        rows.iter().any(|row| row.contains(needle))
+    }
+
+    /// Adds a task through the real New form.
+    fn add(app: &mut App, title: &str, description_lines: &[&str]) {
+        press(app, "n");
+        press(app, title);
+        app.handle_key(key(KeyCode::Tab));
+        for (index, line) in description_lines.iter().enumerate() {
+            if index > 0 {
+                app.handle_key(key(KeyCode::Enter));
+            }
+            press(app, line);
+        }
+        app.handle_key(ctrl('s'));
+    }
+
+    #[test]
+    fn list_uses_two_rows_per_task_and_one_filled_circle() {
+        let mut app = app_with(&[]);
+        add(&mut app, "Renew passport", &[]);
+        add(
+            &mut app,
+            "Call the plumber",
+            &["Kitchen sink", "is leaking"],
+        );
+        add(&mut app, "Buy milk", &["Two liters"]);
+
+        let rows = render(&app, 80, 24);
+        // View name on the left, count on the right with a one-column margin.
+        assert_eq!(rows[0], format!("{:<73}3 open", " termido  Main"));
+        assert_eq!(rows[0].width(), 79);
+        assert_eq!(rows[1], " ●  Buy milk");
+        assert_eq!(rows[2], "    Two liters");
+        assert_eq!(rows[3], " ○  Call the plumber");
+        assert_eq!(rows[4], "    Kitchen sink is leaking");
+        // No description: the task takes a single row.
+        assert_eq!(rows[5], " ○  Renew passport");
+        assert_eq!(rows[6], "");
+        assert_eq!(count(&rows, CURSOR_ON), 1);
+        assert_eq!(count(&rows, CURSOR_OFF), 2);
+    }
+
+    #[test]
+    fn filled_circle_follows_the_cursor() {
+        let mut app = app_with(&["a", "b", "c"]);
+        press(&mut app, "j");
+        let rows = render(&app, 80, 24);
+        assert_eq!(rows[1], " ○  a");
+        assert_eq!(rows[2], " ●  b");
+        assert_eq!(rows[3], " ○  c");
+    }
+
+    #[test]
+    fn long_title_and_description_are_capped_with_an_ellipsis() {
+        let mut app = app_with(&[]);
+        add(&mut app, &"title ".repeat(30), &[&"word ".repeat(40)]);
+        let rows = render(&app, 60, 24);
+        assert!(rows[1].ends_with('…'), "{:?}", rows[1]);
+        assert!(rows[2].ends_with('…'), "{:?}", rows[2]);
+        assert!(rows[1].width() <= 60);
+        assert!(rows[2].width() <= 60);
+        // Still only two rows for the task.
+        assert_eq!(rows[3], "");
+    }
+
+    #[test]
+    fn footer_lists_main_commands_and_fills_the_last_row() {
+        let app = app_with(&["a"]);
+        let rows = render(&app, 80, 24);
+        assert_eq!(
+            rows[23],
+            " New (n)  Details (d)  Done (x)  Remove (r)  Reorder (o)  History (h)  Quit (q)"
+        );
+    }
+
+    #[test]
+    fn history_swaps_the_commands_and_shows_completion_dates() {
+        let mut app = app_with(&["a", "b"]);
+        press(&mut app, "xh");
+        let rows = render(&app, 80, 24);
+        assert!(rows[0].starts_with(" termido  History"));
+        assert!(rows[0].ends_with("1 done"));
+        assert_eq!(
+            rows[23],
+            " Details (d)  Reopen (x)  Remove (r)  Main (m)  Quit (q)"
+        );
+        assert!(!rows[23].contains("History (h)"));
+        assert!(!rows[23].contains("New (n)"));
+        // " ●  a" on the left, "YYYY-MM-DD" at the right edge.
+        assert!(rows[1].starts_with(" ●  a"));
+        let date = rows[1].rsplit(' ').next().unwrap();
+        assert_eq!(date.len(), 10);
+        assert!(date.starts_with("20"));
+    }
+
+    #[test]
+    fn footer_wraps_on_a_narrow_terminal() {
+        let app = app_with(&["a"]);
+        let rows = render(&app, 40, 12);
+        let footer = rows[9..].join(" ");
+        for (label, command_key) in MAIN_COMMANDS {
+            assert!(
+                footer.contains(&format!("{label} ({command_key})")),
+                "{footer}"
+            );
+        }
+        assert!(rows.iter().all(|row| row.width() <= 40));
+    }
+
+    #[test]
+    fn reorder_mode_shows_its_own_commands() {
+        let mut app = app_with(&["a", "b"]);
+        press(&mut app, "o");
+        let rows = render(&app, 80, 24);
+        assert!(rows[0].starts_with(" termido  Reorder"));
+        assert_eq!(rows[23], " Move (up/down)  Save (enter)  Cancel (esc)");
+    }
+
+    #[test]
+    fn empty_states() {
+        let mut app = app_with(&[]);
+        assert!(has(
+            &render(&app, 80, 24),
+            "No tasks yet. Press n to create one."
+        ));
+        press(&mut app, "h");
+        assert!(has(&render(&app, 80, 24), "Nothing completed yet."));
+    }
+
+    #[test]
+    fn too_small_terminal_shows_a_message_only() {
+        let app = app_with(&["a"]);
+        for (width, height) in [(39, 24), (80, 9), (10, 3)] {
+            let rows = render(&app, width, height);
+            assert!(has(&rows, "Terminal"), "{width}x{height}: {rows:?}");
+            assert!(!has(&rows, CURSOR_ON));
+        }
+    }
+
+    #[test]
+    fn long_list_scrolls_to_keep_the_cursor_visible() {
+        let titles: Vec<String> = (1..=40).map(|n| format!("task {n}")).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let mut app = app_with(&titles);
+
+        press(&mut app, "G");
+        let rows = render(&app, 80, 12);
+        assert!(has(&rows, "●  task 40"));
+        assert_eq!(count(&rows, CURSOR_ON), 1);
+
+        // Moving up inside the visible window must not scroll.
+        press(&mut app, "k");
+        let rows = render(&app, 80, 12);
+        assert!(has(&rows, "●  task 39"));
+        assert!(has(&rows, "○  task 40"));
+
+        press(&mut app, "g");
+        let rows = render(&app, 80, 12);
+        assert_eq!(rows[1], " ●  task 1");
+    }
+
+    #[test]
+    fn details_popup_shows_the_whole_task() {
+        let mut app = app_with(&[]);
+        add(
+            &mut app,
+            "Buy milk",
+            &["Two liters", "", "Organic if possible"],
+        );
+        press(&mut app, "d");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, " Details "));
+        assert!(has(&rows, "Buy milk"));
+        assert!(has(&rows, "Two liters"));
+        assert!(has(&rows, "Organic if possible"));
+        assert!(has(&rows, "Created 20"));
+        assert!(has(&rows, "e edit  Esc close"));
+        assert!(!has(&rows, "scroll"));
+    }
+
+    #[test]
+    fn details_popup_scrolls_long_descriptions() {
+        let mut app = app_with(&[]);
+        let lines: Vec<String> = (1..=60).map(|n| format!("line {n}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        add(&mut app, "Long one", &lines);
+        press(&mut app, "d");
+
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "j/k scroll"));
+        assert!(has(&rows, "-- more --"));
+        assert!(!has(&rows, "line 60"));
+        // Once in the list behind the popup, once as the popup's heading.
+        assert_eq!(count(&rows, "Long one"), 2);
+
+        press(&mut app, "G");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "line 60"));
+        assert!(!has(&rows, "-- more --"));
+        assert_eq!(count(&rows, "Long one"), 1, "heading scrolled away");
+
+        // Scrolling back up one step at a time works from the clamped position.
+        press(&mut app, "k");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "-- more --"));
+        assert!(!has(&rows, "line 60"));
+    }
+
+    #[test]
+    fn details_wraps_long_lines_instead_of_cutting_them() {
+        let mut app = app_with(&[]);
+        let sentence = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        add(&mut app, "Wrap", &[sentence]);
+        press(&mut app, "d");
+        let text = render(&app, 50, 24).join(" ");
+        for word in sentence.split(' ') {
+            assert!(text.contains(word), "missing {word}");
+        }
+    }
+
+    #[test]
+    fn new_form_popup_shows_both_fields_and_hints() {
+        let mut app = app_with(&["a"]);
+        press(&mut app, "n");
+        press(&mut app, "Buy milk");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, " New task "));
+        assert!(has(&rows, "Title"));
+        assert!(has(&rows, "Description"));
+        assert!(has(&rows, "Buy milk"));
+        assert!(has(&rows, "Tab next  Ctrl+S save  Esc cancel"));
+
+        app.handle_key(ctrl('s'));
+        press(&mut app, "n");
+        app.handle_key(ctrl('s'));
+        assert!(has(&render(&app, 80, 24), "Title is required"));
+    }
+
+    #[test]
+    fn popups_fit_the_smallest_supported_terminal() {
+        let mut app = app_with(&[]);
+        add(&mut app, "Buy milk", &["Two liters"]);
+        press(&mut app, "d");
+        let rows = render(&app, MIN_WIDTH, MIN_HEIGHT);
+        assert!(has(&rows, "Buy milk"));
+        assert!(has(&rows, "e edit  Esc close"));
+
+        press(&mut app, "e");
+        let rows = render(&app, MIN_WIDTH, MIN_HEIGHT);
+        assert!(has(&rows, " Edit task "));
+        assert!(has(&rows, "Tab next  Ctrl+S save  Esc cancel"));
+        assert!(has(&rows, "Two liters"));
+    }
+
+    #[test]
+    fn confirm_popups() {
+        let mut app = app_with(&["Buy milk"]);
+        press(&mut app, "r");
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "Remove \"Buy milk\"?"));
+        assert!(has(&rows, "y yes  n no"));
+
+        press(&mut app, "nn");
+        press(&mut app, "draft");
+        app.handle_key(key(KeyCode::Esc));
+        let rows = render(&app, 80, 24);
+        assert!(has(&rows, "Discard changes?"));
+        // The form stays visible behind the question.
+        assert!(has(&rows, " New task "));
+    }
+
+    #[test]
+    fn nothing_on_screen_is_an_emoji() {
+        let mut app = app_with(&[]);
+        add(&mut app, "Buy milk", &["Two liters"]);
+        add(&mut app, "Call the plumber", &[]);
+        let mut screens = vec![render(&app, 80, 24)];
+        for keys in ["d", "e"] {
+            press(&mut app, keys);
+            screens.push(render(&app, 80, 24));
+        }
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        for keys in ["r", "n", "o", "j"] {
+            press(&mut app, keys);
+            screens.push(render(&app, 80, 24));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        press(&mut app, "xh");
+        screens.push(render(&app, 80, 24));
+
+        for ch in screens.iter().flatten().flat_map(|row| row.chars()) {
+            let code = ch as u32;
+            let emoji = (0x1F000..=0x1FAFF).contains(&code)
+                || (0x2600..=0x27BF).contains(&code)
+                || (0x2B00..=0x2BFF).contains(&code)
+                || code == 0xFE0F;
+            assert!(!emoji, "emoji-range character on screen: {ch:?}");
+        }
+    }
+
+    #[test]
+    fn wide_characters_stay_inside_the_terminal() {
+        let mut app = app_with(&[]);
+        add(
+            &mut app,
+            &"日本語のタイトル".repeat(12),
+            &[&"説明文".repeat(40)],
+        );
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in 1..3 {
+            let row: String = (0..50).map(|x| buffer[(x, y)].symbol()).collect();
+            assert!(row.contains('…'), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn popups_are_not_overdrawn_by_wide_characters_behind_them() {
+        // Titles made of double-width characters, shifted by one column so
+        // that a popup edge lands on the second half of a character whatever
+        // the popup's position is.
+        let mut app = app_with(&[]);
+        for prefix in ["", "a"] {
+            let title = format!("{prefix}{}", "日本語".repeat(30));
+            for _ in 0..6 {
+                add(&mut app, &title, &[&title]);
+            }
+        }
+
+        for width in [60, 61, 80, 81] {
+            // Details popup over the list.
+            press(&mut app, "d");
+            assert_wide_characters_are_whole(&app, width);
+            // Edit form over the list.
+            press(&mut app, "e");
+            assert_wide_characters_are_whole(&app, width);
+            // "Discard changes?" over the form.
+            press(&mut app, "x");
+            app.handle_key(key(KeyCode::Esc));
+            assert!(matches!(app.mode, Mode::Confirm(Confirm::Discard { .. })));
+            assert_wide_characters_are_whole(&app, width);
+            press(&mut app, "y");
+            app.handle_key(key(KeyCode::Esc));
+            // "Remove ...?" over the list.
+            press(&mut app, "r");
+            assert!(matches!(app.mode, Mode::Confirm(Confirm::Remove { .. })));
+            assert_wide_characters_are_whole(&app, width);
+            press(&mut app, "n");
+            assert!(matches!(app.mode, Mode::List));
+        }
+    }
+
+    /// A double-width character owns the column after it. If something else
+    /// is drawn in that column, the terminal shows the character and drops
+    /// the other cell (for example a popup border). This checks the frame as
+    /// drawn, before the backend gets it.
+    fn assert_wide_characters_are_whole(app: &App, width: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+        let mut drawn = None;
+        terminal
+            .draw(|frame| {
+                draw(frame, app);
+                drawn = Some(frame.buffer_mut().clone());
+            })
+            .unwrap();
+        let buffer = drawn.unwrap();
+        let area = buffer.area;
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right().saturating_sub(1) {
+                if buffer[(x, y)].symbol().width() > 1 {
+                    let next = buffer[(x + 1, y)].symbol();
+                    assert!(
+                        next.trim().is_empty(),
+                        "width {width}: wide character at column {x}, row {y} is overlapped by {next:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_respects_display_width() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello", 5), "hello");
+        assert_eq!(truncate("hello world", 8), "hello w…");
+        assert_eq!(truncate("hello world", 7), "hello…");
+        assert_eq!(truncate("hello", 1), "…");
+        assert_eq!(truncate("hello", 0), "");
+        // Each of these characters is two columns wide.
+        assert_eq!(truncate("日本語日本語", 7), "日本語…");
+        assert_eq!(truncate("日本語日本語", 6), "日本…");
+    }
+
+    #[test]
+    fn one_line_folds_whitespace() {
+        assert_eq!(one_line("a\nb\t c   d\n\n"), "a b c d");
+        assert_eq!(one_line("  \n "), "");
+    }
+
+    #[test]
+    fn wrap_text_wraps_words_and_keeps_line_breaks() {
+        assert_eq!(wrap_text("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_text("one\n\ntwo", 10), ["one", "", "two"]);
+        assert_eq!(wrap_text("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_text("ab abcdefgh", 4), ["ab", "abcd", "efgh"]);
+        assert_eq!(wrap_text("  indented", 20), ["  indented"]);
+        assert_eq!(wrap_text("exactly10!", 10), ["exactly10!"]);
+        assert!(wrap_text("", 10).is_empty());
+        for row in wrap_text(&"word ".repeat(50), 17) {
+            assert!(row.width() <= 17, "{row:?}");
+        }
+    }
+}
