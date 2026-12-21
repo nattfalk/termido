@@ -1,6 +1,6 @@
 # termido
 
-Terminal based Todo app
+Terminal based Todo app since I'm tired of all slow and/or mediocre desktop/web applications. Terminal for the win! :D
 
 [![CI](https://github.com/nattfalk/termido/actions/workflows/ci.yml/badge.svg)](https://github.com/nattfalk/termido/actions/workflows/ci.yml)
 
