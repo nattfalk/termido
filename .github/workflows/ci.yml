@@ -34,51 +34,36 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Test
-        run: cargo test --locked
-
-  # Builds the binaries that a release ships, on every push, so a broken
-  # release build is found long before a version is tagged.
+  # Runs the tests, then builds the binaries that a release ships. This
+  # happens on every push, so a broken release build is found long before a
+  # version is tagged.
+  #
+  # Each system does all of it in one job. macOS runners are scarce, and a job
+  # that gets none within 15 minutes is cancelled, which fails the whole run:
+  # a run that waits for one macOS runner gets through more often than one
+  # that waits for three.
   build:
-    name: Build (${{ matrix.target }})
+    name: Test and build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - name: Linux
             os: ubuntu-latest
-            run: true
-          - target: aarch64-apple-darwin
+            targets: x86_64-unknown-linux-musl
+          - name: macOS
             os: macos-latest
-            run: true
-          # Cross-compiled on the Apple silicon runner, so it is not run here.
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            run: false
-          - target: x86_64-pc-windows-msvc
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: Windows
             os: windows-latest
-            run: true
+            targets: x86_64-pc-windows-msvc
     defaults:
       run:
         shell: bash
     env:
-      TARGET: ${{ matrix.target }}
+      # One or more Rust targets, separated by spaces.
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -87,37 +72,51 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add "$TARGET"
+          rustup target add $TARGETS
       - name: Install musl tools
-        if: contains(matrix.target, 'musl')
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes musl-tools
+      - name: Test
+        run: cargo test --locked
       - name: Build
-        run: cargo build --release --locked --target "$TARGET"
-      - name: Smoke test
-        if: matrix.run
         run: |
-          bin="target/$TARGET/release/termido"
-          "$bin" --version
-          "$bin" --db "$RUNNER_TEMP/smoke.db" --list
+          for target in $TARGETS; do
+            cargo build --release --locked --target "$target"
+          done
+      - name: Smoke test
+        run: |
+          for target in $TARGETS; do
+            # The Intel binary is cross-compiled on Apple silicon and cannot
+            # be counted on to run there.
+            if [ "$target" = x86_64-apple-darwin ] && [ "$(uname -m)" = arm64 ]; then
+              echo "$target: built, not run on this runner"
+              continue
+            fi
+            bin="target/$target/release/termido"
+            "$bin" --version
+            "$bin" --db "$RUNNER_TEMP/smoke-$target.db" --list
+          done
       - name: Package
         run: |
-          # The version in Cargo.toml names the archive, tagged or not.
+          # The version in Cargo.toml names the archives, tagged or not.
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          name="termido-v$version-$TARGET"
-          mkdir "$name"
-          cp README.md LICENSE "$name/"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cp "target/$TARGET/release/termido.exe" "$name/"
-            7z a "$name.zip" "$name"
-          else
-            cp "target/$TARGET/release/termido" "$name/"
-            tar -czf "$name.tar.gz" "$name"
-          fi
+          for target in $TARGETS; do
+            name="termido-v$version-$target"
+            mkdir "$name"
+            cp README.md LICENSE "$name/"
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              cp "target/$target/release/termido.exe" "$name/"
+              7z a "$name.zip" "$name"
+            else
+              cp "target/$target/release/termido" "$name/"
+              tar -czf "$name.tar.gz" "$name"
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: termido-${{ matrix.target }}
+          name: termido-${{ matrix.name }}
           path: |
             termido-v*.tar.gz
             termido-v*.zip
