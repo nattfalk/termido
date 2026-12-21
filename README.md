@@ -237,7 +237,8 @@ cargo clippy --all-targets -- -D warnings
 
 Every push and pull request runs these checks on GitHub Actions, runs the
 tests on Linux, macOS and Windows, and builds the release binaries for all
-four targets ([ci.yml](.github/workflows/ci.yml)).
+four targets ([ci.yml](.github/workflows/ci.yml)). A change that touches only
+Markdown files, such as this README, starts no run.
 
 ## Versioning and releases
 

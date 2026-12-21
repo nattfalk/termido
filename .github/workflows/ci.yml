@@ -1,10 +1,15 @@
 name: CI
 
+# A push or pull request that changes nothing but Markdown files starts no
+# run: documentation cannot break the build.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
   pull_request:
+    paths-ignore: ["**.md"]
   # The release workflow runs these same jobs before it publishes anything.
+  # A release always runs them, whatever files changed.
   workflow_call:
 
 permissions:
