@@ -92,7 +92,7 @@ opens the project you used last.
 - `P` (`Shift+P`) opens the Projects view, where you create, rename and remove
   projects.
 - To move a task to another project, edit it and change its **Project** field.
-  The task lands at the top of the other project.
+  The task lands at the bottom of the other project.
 
 Removing a project also removes every task in it, open and completed. termido
 asks first and says how many tasks that is. The last remaining project cannot
@@ -121,9 +121,9 @@ In Main and History:
 | `P`                           | Open the Projects view                             |
 | `q` or `Ctrl+C`               | Quit                                               |
 
-New tasks are added at the top. To change the order, press `o`, move the task
-with `Up` / `Down` (`g` / `G` for top / bottom), then `Enter` to save or `Esc`
-to put it back. Each project has its own order.
+New and reopened tasks are added at the bottom. To change the order, press `o`,
+move the task with `Up` / `Down` (`g` / `G` for top / bottom), then `Enter` to
+save or `Esc` to put it back. Each project has its own order.
 
 In the Projects view:
 

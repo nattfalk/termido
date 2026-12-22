@@ -800,12 +800,12 @@ mod tests {
         // margin.
         assert_eq!(rows[0], format!("{:<73}3 open", " termido  Work / Main"));
         assert_eq!(rows[0].width(), 79);
-        assert_eq!(rows[1], " ●  Buy milk");
-        assert_eq!(rows[2], "    Two liters");
-        assert_eq!(rows[3], " ○  Call the plumber");
-        assert_eq!(rows[4], "    Kitchen sink is leaking");
         // No description: the task takes a single row.
-        assert_eq!(rows[5], " ○  Renew passport");
+        assert_eq!(rows[1], " ○  Renew passport");
+        assert_eq!(rows[2], " ○  Call the plumber");
+        assert_eq!(rows[3], "    Kitchen sink is leaking");
+        assert_eq!(rows[4], " ●  Buy milk");
+        assert_eq!(rows[5], "    Two liters");
         assert_eq!(rows[6], "");
         assert_eq!(count(&rows, CURSOR_ON), 1);
         assert_eq!(count(&rows, CURSOR_OFF), 2);
