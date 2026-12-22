@@ -749,7 +749,7 @@ pub mod tests {
         let store = Store::open_in_memory().unwrap();
         let project = store.create_project("Work").unwrap();
         store.set_current_project(project).unwrap();
-        for title in titles.iter().rev() {
+        for title in titles {
             store.insert(project, title, "").unwrap();
         }
         App::new(store, None).unwrap()
@@ -764,7 +764,7 @@ pub mod tests {
     /// does not become the current project.
     pub fn add_project(app: &mut App, name: &str, titles: &[&str]) -> i64 {
         let id = app.store.create_project(name).unwrap();
-        for title in titles.iter().rev() {
+        for title in titles {
             app.store.insert(id, title, "").unwrap();
         }
         app.reload().unwrap();
@@ -819,9 +819,9 @@ pub mod tests {
     }
 
     #[test]
-    fn new_task_is_saved_on_top_and_selected() {
+    fn new_task_is_saved_at_the_bottom_and_selected() {
         let mut app = app_with(&["a", "b"]);
-        press(&mut app, "jn");
+        press(&mut app, "n");
         assert!(matches!(app.mode, Mode::Form { .. }));
         press(&mut app, "Buy milk");
         app.handle_key(key(KeyCode::Enter));
@@ -831,9 +831,9 @@ pub mod tests {
         app.handle_key(ctrl('s'));
 
         assert!(matches!(app.mode, Mode::List));
-        assert_eq!(titles(&app.open), ["Buy milk", "a", "b"]);
-        assert_eq!(app.open[0].description, "two liters\norganic");
-        assert_eq!(app.cursor(), 0);
+        assert_eq!(titles(&app.open), ["a", "b", "Buy milk"]);
+        assert_eq!(app.open[2].description, "two liters\norganic");
+        assert_eq!(app.cursor(), 2);
     }
 
     #[test]
@@ -844,7 +844,7 @@ pub mod tests {
         assert!(matches!(app.mode, Mode::Form { .. }));
         assert!(!app.should_quit);
         app.handle_key(ctrl('s'));
-        assert_eq!(titles(&app.open), ["qrxhond", "a"]);
+        assert_eq!(titles(&app.open), ["a", "qrxhond"]);
     }
 
     #[test]
@@ -891,7 +891,7 @@ pub mod tests {
     }
 
     #[test]
-    fn done_moves_to_history_and_reopen_brings_it_back_on_top() {
+    fn done_moves_to_history_and_reopen_brings_it_back_at_the_bottom() {
         let mut app = app_with(&["a", "b", "c"]);
         press(&mut app, "jx");
         assert_eq!(titles(&app.open), ["a", "c"]);
@@ -904,7 +904,7 @@ pub mod tests {
         assert!(app.done.is_empty());
         press(&mut app, "m");
         assert_eq!(app.view, View::Main);
-        assert_eq!(titles(&app.open), ["b", "a", "c"]);
+        assert_eq!(titles(&app.open), ["a", "c", "b"]);
         assert_eq!(app.current().unwrap().title, "c", "cursor follows its task");
     }
 
@@ -1013,14 +1013,14 @@ pub mod tests {
     }
 
     #[test]
-    fn new_task_goes_above_a_custom_order() {
+    fn new_task_goes_below_a_custom_order() {
         let mut app = app_with(&["a", "b", "c"]);
         press(&mut app, "oj");
         app.handle_key(key(KeyCode::Enter));
         press(&mut app, "n");
         press(&mut app, "d");
         app.handle_key(ctrl('s'));
-        assert_eq!(titles(&app.open), ["d", "b", "a", "c"]);
+        assert_eq!(titles(&app.open), ["b", "a", "c", "d"]);
     }
 
     #[test]
@@ -1203,9 +1203,9 @@ pub mod tests {
 
         // A new task lands in the project that is open.
         press(&mut app, "n");
-        press(&mut app, "h0");
+        press(&mut app, "h3");
         app.handle_key(ctrl('s'));
-        assert_eq!(titles(&app.open), ["h0", "h1", "h2"]);
+        assert_eq!(titles(&app.open), ["h1", "h2", "h3"]);
 
         switch_to(&mut app, "wo");
         assert!(app.open.is_empty());
@@ -1488,7 +1488,11 @@ pub mod tests {
             "the task is no longer in the project on screen"
         );
         assert_eq!(titles(&app.open), ["a"]);
-        assert_eq!(stored_open_in(&app, home), ["b", "h1"], "on top of Home");
+        assert_eq!(
+            stored_open_in(&app, home),
+            ["h1", "b"],
+            "at the bottom of Home"
+        );
         assert_eq!(app.cursor(), 0);
     }
 

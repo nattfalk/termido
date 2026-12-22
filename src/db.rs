@@ -65,6 +65,10 @@ const TASK_COLUMNS: &str = "tasks.id, tasks.project_id, tasks.title, tasks.descr
     strftime('%Y-%m-%d %H:%M', tasks.created_at / 1000, 'unixepoch', 'localtime'),
     strftime('%Y-%m-%d %H:%M', tasks.completed_at / 1000, 'unixepoch', 'localtime')";
 
+/// The position of a task that enters an open list: below every other task.
+/// Always negative, and so also below the numbers that `save_order` hands out.
+const BOTTOM: &str = "(SELECT MIN(COALESCE(MIN(position), 0), 0) - 1 FROM tasks)";
+
 const PROJECT_COLUMNS: &str = "projects.id, projects.name,
     (SELECT COUNT(*) FROM tasks WHERE project_id = projects.id AND completed_at IS NULL),
     (SELECT COUNT(*) FROM tasks WHERE project_id = projects.id AND completed_at IS NOT NULL)";
@@ -275,8 +279,8 @@ impl Store {
 
     // ---- tasks ----
 
-    /// Open tasks of a project in display order: manual order, newest on top
-    /// by default.
+    /// Open tasks of a project in display order: manual order, newest at
+    /// the bottom by default.
     pub fn list_open(&self, project_id: i64) -> Result<Vec<Task>> {
         self.list(
             project_id,
@@ -324,28 +328,32 @@ impl Store {
         Ok(tasks)
     }
 
-    /// Adds a task at the top of a project's open list and returns its id.
+    /// Adds a task at the bottom of a project's open list and returns its id.
     pub fn insert(&self, project_id: i64, title: &str, description: &str) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO tasks (project_id, title, description, position, created_at, updated_at)
-             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks), ?4, ?4)",
+            &format!(
+                "INSERT INTO tasks
+                     (project_id, title, description, position, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, {BOTTOM}, ?4, ?4)"
+            ),
             params![project_id, title, description, self.now()],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
     /// Saves a task's text and project. A task that changes project lands at
-    /// the top of its new project; otherwise it keeps its place.
+    /// the bottom of its new project; otherwise it keeps its place.
     pub fn update(&self, id: i64, title: &str, description: &str, project_id: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE tasks
-             SET title = ?1,
-                 description = ?2,
-                 updated_at = ?3,
-                 position = CASE WHEN project_id = ?5 THEN position
-                            ELSE (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks) END,
-                 project_id = ?5
-             WHERE id = ?4",
+            &format!(
+                "UPDATE tasks
+                 SET title = ?1,
+                     description = ?2,
+                     updated_at = ?3,
+                     position = CASE WHEN project_id = ?5 THEN position ELSE {BOTTOM} END,
+                     project_id = ?5
+                 WHERE id = ?4"
+            ),
             params![title, description, self.now(), id, project_id],
         )?;
         Ok(())
@@ -361,14 +369,16 @@ impl Store {
         Ok(())
     }
 
-    /// Moves a completed task back to the top of the open list.
+    /// Moves a completed task back to the bottom of the open list.
     pub fn reopen(&self, id: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE tasks
-             SET completed_at = NULL,
-                 position = (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks),
-                 updated_at = ?1
-             WHERE id = ?2 AND completed_at IS NOT NULL",
+            &format!(
+                "UPDATE tasks
+                 SET completed_at = NULL,
+                     position = {BOTTOM},
+                     updated_at = ?1
+                 WHERE id = ?2 AND completed_at IS NOT NULL"
+            ),
             params![self.now(), id],
         )?;
         Ok(())
@@ -388,8 +398,8 @@ impl Store {
             let mut statement =
                 transaction.prepare_cached("UPDATE tasks SET position = ?1 WHERE id = ?2")?;
             // Positions only order tasks within a project. A task added
-            // meanwhile has MAX(position) + 1 over all tasks, which is above
-            // these numbers, so it keeps its place on top.
+            // meanwhile has a negative position (see BOTTOM), which is below
+            // these numbers, so it keeps its place at the bottom.
             for (index, id) in ids.iter().enumerate() {
                 statement.execute(params![(ids.len() - index) as i64, id])?;
             }
@@ -466,10 +476,10 @@ mod tests {
     // ---- tasks ----
 
     #[test]
-    fn new_tasks_land_on_top() {
+    fn new_tasks_land_at_the_bottom() {
         let (store, project, _) = store_with(&["first", "second", "third"]);
         let open = store.list_open(project).unwrap();
-        assert_eq!(titles(&open), ["third", "second", "first"]);
+        assert_eq!(titles(&open), ["first", "second", "third"]);
     }
 
     #[test]
@@ -495,8 +505,8 @@ mod tests {
         let (store, project, ids) = store_with(&["a", "b", "c"]);
         store.update(ids[0], "new", "details", project).unwrap();
         let open = store.list_open(project).unwrap();
-        assert_eq!(titles(&open), ["c", "b", "new"]);
-        assert_eq!(open[2].description, "details");
+        assert_eq!(titles(&open), ["new", "b", "c"]);
+        assert_eq!(open[0].description, "details");
     }
 
     #[test]
@@ -511,11 +521,11 @@ mod tests {
     }
 
     #[test]
-    fn reopen_returns_task_to_the_top() {
+    fn reopen_returns_task_to_the_bottom() {
         let (store, project, ids) = store_with(&["a", "b", "c"]);
         store.set_done(ids[0]).unwrap();
         store.reopen(ids[0]).unwrap();
-        assert_eq!(titles(&store.list_open(project).unwrap()), ["a", "c", "b"]);
+        assert_eq!(titles(&store.list_open(project).unwrap()), ["b", "c", "a"]);
         assert!(store.list_done(project).unwrap().is_empty());
     }
 
@@ -530,16 +540,33 @@ mod tests {
     }
 
     #[test]
-    fn save_order_is_kept_and_new_tasks_still_go_on_top() {
+    fn save_order_is_kept_and_new_tasks_still_go_to_the_bottom() {
         let (store, project, ids) = store_with(&["a", "b", "c"]);
-        // Display order is c, b, a. Move "a" to the top.
-        store.save_order(&[ids[0], ids[2], ids[1]]).unwrap();
-        assert_eq!(titles(&store.list_open(project).unwrap()), ["a", "c", "b"]);
+        // Display order is a, b, c. Move "c" to the top.
+        store.save_order(&[ids[2], ids[0], ids[1]]).unwrap();
+        assert_eq!(titles(&store.list_open(project).unwrap()), ["c", "a", "b"]);
         store.insert(project, "d", "").unwrap();
         assert_eq!(
             titles(&store.list_open(project).unwrap()),
-            ["d", "a", "c", "b"]
+            ["c", "a", "b", "d"]
         );
+    }
+
+    #[test]
+    fn a_task_added_during_a_reorder_stays_at_the_bottom() {
+        // Positions 5 and 9: there is room for a new task above zero.
+        let store = Store::init(version_1_database(&[("a", 5, None), ("b", 9, None)])).unwrap();
+        let project = store.current_project().unwrap().unwrap().id;
+        let ids: Vec<i64> = store
+            .list_open(project)
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        // Another running termido adds a task before the order is saved.
+        store.insert(project, "c", "").unwrap();
+        store.save_order(&[ids[1], ids[0]]).unwrap();
+        assert_eq!(titles(&store.list_open(project).unwrap()), ["a", "b", "c"]);
     }
 
     // ---- projects ----
@@ -580,18 +607,18 @@ mod tests {
         let w2 = store.insert(work, "w2", "").unwrap();
         store.insert(home, "h2", "").unwrap();
 
-        assert_eq!(titles(&store.list_open(work).unwrap()), ["w2", "w1"]);
-        assert_eq!(titles(&store.list_open(home).unwrap()), ["h2", "h1"]);
+        assert_eq!(titles(&store.list_open(work).unwrap()), ["w1", "w2"]);
+        assert_eq!(titles(&store.list_open(home).unwrap()), ["h1", "h2"]);
 
         // Reordering one project leaves the other alone, and new tasks still
-        // land on top in both.
-        store.save_order(&[w1, w2]).unwrap();
-        assert_eq!(titles(&store.list_open(work).unwrap()), ["w1", "w2"]);
-        assert_eq!(titles(&store.list_open(home).unwrap()), ["h2", "h1"]);
+        // land at the bottom in both.
+        store.save_order(&[w2, w1]).unwrap();
+        assert_eq!(titles(&store.list_open(work).unwrap()), ["w2", "w1"]);
+        assert_eq!(titles(&store.list_open(home).unwrap()), ["h1", "h2"]);
         store.insert(work, "w3", "").unwrap();
         store.insert(home, "h3", "").unwrap();
-        assert_eq!(titles(&store.list_open(work).unwrap()), ["w3", "w1", "w2"]);
-        assert_eq!(titles(&store.list_open(home).unwrap()), ["h3", "h2", "h1"]);
+        assert_eq!(titles(&store.list_open(work).unwrap()), ["w2", "w1", "w3"]);
+        assert_eq!(titles(&store.list_open(home).unwrap()), ["h1", "h2", "h3"]);
 
         store.set_done(h1).unwrap();
         assert_eq!(titles(&store.list_done(home).unwrap()), ["h1"]);
@@ -599,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_task_lands_on_top_of_its_new_project() {
+    fn a_moved_task_lands_at_the_bottom_of_its_new_project() {
         let store = Store::open_in_memory().unwrap();
         let work = store.create_project("Work").unwrap();
         let home = store.create_project("Home").unwrap();
@@ -610,8 +637,8 @@ mod tests {
         store.update(old, "old task", "", home).unwrap();
         assert!(store.list_open(work).unwrap().is_empty());
         let open = store.list_open(home).unwrap();
-        assert_eq!(titles(&open), ["old task", "h2", "h1"]);
-        assert_eq!(open[0].project_id, home);
+        assert_eq!(titles(&open), ["h1", "h2", "old task"]);
+        assert_eq!(open[2].project_id, home);
     }
 
     #[test]
@@ -768,7 +795,7 @@ mod tests {
         store.insert(default, "e", "").unwrap();
         assert_eq!(
             titles(&store.list_open(default).unwrap()),
-            ["e", "b", "c", "a"]
+            ["b", "c", "a", "e"]
         );
     }
 
@@ -813,7 +840,7 @@ mod tests {
             let b = store.insert(work, "b", "").unwrap();
             let c = store.insert(work, "c", "").unwrap();
             store.insert(home, "h", "").unwrap();
-            store.save_order(&[a, b, c]).unwrap();
+            store.save_order(&[c, b, a]).unwrap();
             store.set_done(b).unwrap();
             store.set_current_project(home).unwrap();
             store.set_current_project(work).unwrap();
@@ -821,7 +848,7 @@ mod tests {
         };
         let store = Store::open(&path).unwrap();
         assert_eq!(store.current_project().unwrap().unwrap().id, work);
-        assert_eq!(titles(&store.list_open(work).unwrap()), ["a", "c"]);
+        assert_eq!(titles(&store.list_open(work).unwrap()), ["c", "a"]);
         assert_eq!(titles(&store.list_done(work).unwrap()), ["b"]);
         assert_eq!(titles(&store.list_open(home).unwrap()), ["h"]);
         drop(store);

@@ -122,10 +122,10 @@ mod tests {
     fn with_a_project_lists_only_its_tasks_without_the_name() {
         assert_eq!(
             listing(&sample(), Some(5), Some("Home")),
-            "1. Buy milk\n   Two liters, the organic kind.\n\n   \
-             Also check the oat milk price.\n\
+            "1. Renew passport\n\
              2. Call the plumber\n   Kitchen sink is leaking again.\n\
-             3. Renew passport\n"
+             3. Buy milk\n   Two liters, the organic kind.\n\n   \
+             Also check the oat milk price.\n"
         );
         assert_eq!(
             listing(&sample(), None, Some("work")),
@@ -143,8 +143,7 @@ mod tests {
         );
         assert_eq!(
             listing(&sample(), Some(1), Some("Home")),
-            "1. Buy milk\n   Two liters, the organic kind.\n\n   \
-             Also check the oat milk price.\n"
+            "1. Renew passport\n"
         );
         assert_eq!(listing(&sample(), Some(0), None), "");
         assert_eq!(listing(&sample(), Some(0), Some("Home")), "");
@@ -166,12 +165,16 @@ mod tests {
         let a = store.insert(work, "a", "").unwrap();
         let b = store.insert(work, "b", "").unwrap();
         let c = store.insert(work, "c", "").unwrap();
-        store.save_order(&[a, c, b]).unwrap();
-        store.set_done(c).unwrap();
+        let d = store.insert(work, "d", "").unwrap();
+        store.save_order(&[b, d, a, c]).unwrap();
+        store.set_done(d).unwrap();
         // Main order, completed tasks left out.
-        assert_eq!(listing(&store, None, Some("Work")), "1. a\n2. b\n");
+        assert_eq!(listing(&store, None, Some("Work")), "1. b\n2. a\n3. c\n");
         // Newest first, whatever the manual order is.
-        assert_eq!(listing(&store, None, None), "1. Work - b\n2. Work - a\n");
+        assert_eq!(
+            listing(&store, None, None),
+            "1. Work - c\n2. Work - b\n3. Work - a\n"
+        );
     }
 
     #[test]
@@ -199,14 +202,14 @@ mod tests {
     fn numbers_are_right_aligned_past_nine() {
         let store = Store::open_in_memory().unwrap();
         let work = store.create_project("Work").unwrap();
-        for n in (1..=10).rev() {
+        for n in 1..=10 {
             store.insert(work, &format!("task {n}"), "note").unwrap();
         }
         let text = listing(&store, None, Some("Work"));
         assert!(text.starts_with(" 1. task 1\n    note\n"));
         assert!(text.ends_with("10. task 10\n    note\n"));
         let text = listing(&store, None, None);
-        assert!(text.starts_with(" 1. Work - task 1\n    note\n"));
+        assert!(text.starts_with(" 1. Work - task 10\n    note\n"));
     }
 
     #[test]
