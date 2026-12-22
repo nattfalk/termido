@@ -8,11 +8,14 @@ A full-screen todo list for the terminal, written in Rust. Tasks are grouped
 into projects and stored in a local SQLite database.
 
 ```text
- termido  Home / Main                                                    3 open
+ termido v0.2.0  Home / Main                                             3 open
+
  ●  Buy milk
     Two liters, the organic kind if they have it. Also check the oat milk pric…
+
  ○  Call the plumber
     Kitchen sink is leaking again.
+
  ○  Renew passport
 
 

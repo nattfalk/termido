@@ -87,7 +87,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let popup_open = !matches!(app.mode, Mode::List | Mode::Reorder { .. });
     let footer = footer_lines(commands, area.width as usize, popup_open);
 
-    let [header_area, list_area, footer_area] = Layout::vertical([
+    // The second row stays empty to set the header off from the list.
+    let [header_area, _, list_area, footer_area] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(footer.len() as u16),
@@ -142,9 +144,14 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     const APP_NAME: &str = " termido";
+    const APP_VERSION: &str = concat!(" v", env!("CARGO_PKG_VERSION"));
+    let mut title = vec![
+        Span::styled(APP_NAME, bold()),
+        Span::styled(APP_VERSION, dim()),
+    ];
     // Before the first project exists there is nothing else to show.
     let Some(project) = app.project() else {
-        frame.render_widget(Paragraph::new(Span::styled(APP_NAME, bold())), area);
+        frame.render_widget(Paragraph::new(Line::from(title)), area);
         return;
     };
 
@@ -166,13 +173,20 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(area);
 
-    let mut title = vec![Span::styled(APP_NAME, bold()), Span::raw("  ")];
-    if app.view != View::Projects {
+    if app.view == View::Projects {
+        title.push(Span::raw("  "));
+    } else {
         const SEPARATOR: &str = " / ";
-        // A long project name gives way to the view name and the count.
+        // A long project name gives way to the view name and the count, but
+        // the version is left out before the name is shortened.
         let taken = APP_NAME.len() + 2 + SEPARATOR.len() + view.len() + 2;
         let room = (left.width as usize).saturating_sub(taken).max(1);
-        let name = truncate(&one_line(&project.name), room);
+        let name = one_line(&project.name);
+        if name.width() + APP_VERSION.len() > room {
+            title.pop();
+        }
+        let name = truncate(&name, room);
+        title.push(Span::raw("  "));
         title.push(Span::styled(name, accent().add_modifier(Modifier::BOLD)));
         title.push(Span::styled(SEPARATOR, dim()));
     }
@@ -228,7 +242,10 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
         }
         let reordering = matches!(app.mode, Mode::Reorder { .. });
         let items = tasks.iter().enumerate().map(|(index, task)| {
-            ListItem::new(task_lines(task, index == cursor, reordering, width))
+            let mut lines = task_lines(task, index == cursor, reordering, width);
+            // An empty row sets the task off from the next one.
+            lines.push(Line::default());
+            ListItem::new(lines)
         });
         let offset = match app.view {
             View::History => &app.history_offset,
@@ -770,6 +787,11 @@ mod tests {
         rows.iter().any(|row| row.contains(needle))
     }
 
+    /// The left part of the header: the app name and version, then `rest`.
+    fn header(rest: &str) -> String {
+        format!(" termido v{}  {rest}", env!("CARGO_PKG_VERSION"))
+    }
+
     /// Adds a task through the real New form.
     fn add(app: &mut App, title: &str, description_lines: &[&str]) {
         press(app, "n");
@@ -785,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn list_uses_two_rows_per_task_and_one_filled_circle() {
+    fn list_separates_tasks_and_has_one_filled_circle() {
         let mut app = app_with(&[]);
         add(&mut app, "Renew passport", &[]);
         add(
@@ -798,15 +820,19 @@ mod tests {
         let rows = render(&app, 80, 24);
         // Project and view on the left, count on the right with a one-column
         // margin.
-        assert_eq!(rows[0], format!("{:<73}3 open", " termido  Work / Main"));
+        assert_eq!(rows[0], format!("{:<73}3 open", header("Work / Main")));
         assert_eq!(rows[0].width(), 79);
-        // No description: the task takes a single row.
-        assert_eq!(rows[1], " ○  Renew passport");
-        assert_eq!(rows[2], " ○  Call the plumber");
-        assert_eq!(rows[3], "    Kitchen sink is leaking");
-        assert_eq!(rows[4], " ●  Buy milk");
-        assert_eq!(rows[5], "    Two liters");
+        // An empty row below the header and between the tasks. Without a
+        // description a task takes a single row.
+        assert_eq!(rows[1], "");
+        assert_eq!(rows[2], " ○  Renew passport");
+        assert_eq!(rows[3], "");
+        assert_eq!(rows[4], " ○  Call the plumber");
+        assert_eq!(rows[5], "    Kitchen sink is leaking");
         assert_eq!(rows[6], "");
+        assert_eq!(rows[7], " ●  Buy milk");
+        assert_eq!(rows[8], "    Two liters");
+        assert_eq!(rows[9], "");
         assert_eq!(count(&rows, CURSOR_ON), 1);
         assert_eq!(count(&rows, CURSOR_OFF), 2);
     }
@@ -816,9 +842,9 @@ mod tests {
         let mut app = app_with(&["a", "b", "c"]);
         press(&mut app, "j");
         let rows = render(&app, 80, 24);
-        assert_eq!(rows[1], " ○  a");
-        assert_eq!(rows[2], " ●  b");
-        assert_eq!(rows[3], " ○  c");
+        assert_eq!(rows[2], " ○  a");
+        assert_eq!(rows[4], " ●  b");
+        assert_eq!(rows[6], " ○  c");
     }
 
     #[test]
@@ -826,12 +852,12 @@ mod tests {
         let mut app = app_with(&[]);
         add(&mut app, &"title ".repeat(30), &[&"word ".repeat(40)]);
         let rows = render(&app, 60, 24);
-        assert!(rows[1].ends_with('…'), "{:?}", rows[1]);
         assert!(rows[2].ends_with('…'), "{:?}", rows[2]);
-        assert!(rows[1].width() <= 60);
+        assert!(rows[3].ends_with('…'), "{:?}", rows[3]);
         assert!(rows[2].width() <= 60);
+        assert!(rows[3].width() <= 60);
         // Still only two rows for the task.
-        assert_eq!(rows[3], "");
+        assert_eq!(rows[4], "");
     }
 
     #[test]
@@ -858,7 +884,7 @@ mod tests {
         let mut app = app_with(&["a", "b"]);
         press(&mut app, "xh");
         let rows = render(&app, 80, 24);
-        assert!(rows[0].starts_with(" termido  Work / History"));
+        assert!(rows[0].starts_with(&header("Work / History")));
         assert!(rows[0].ends_with("1 done"));
         assert_eq!(rows[22], " Details (d)  Reopen (x)  Remove (r)  Main (m)");
         assert_eq!(rows[23], " Switch (p)  Projects (P)  Quit (q)");
@@ -870,8 +896,8 @@ mod tests {
         assert!(!footer.contains("History (h)"));
         assert!(!footer.contains("New (n)"));
         // " ●  a" on the left, "YYYY-MM-DD" at the right edge.
-        assert!(rows[1].starts_with(" ●  a"));
-        let date = rows[1].rsplit(' ').next().unwrap();
+        assert!(rows[2].starts_with(" ●  a"));
+        let date = rows[2].rsplit(' ').next().unwrap();
         assert_eq!(date.len(), 10);
         assert!(date.starts_with("20"));
     }
@@ -896,7 +922,7 @@ mod tests {
         let mut app = app_with(&["a", "b"]);
         press(&mut app, "o");
         let rows = render(&app, 80, 24);
-        assert!(rows[0].starts_with(" termido  Work / Reorder"));
+        assert!(rows[0].starts_with(&header("Work / Reorder")));
         assert_eq!(rows[23], " Move (up/down)  Save (enter)  Cancel (esc)");
     }
 
@@ -940,7 +966,21 @@ mod tests {
 
         press(&mut app, "g");
         let rows = render(&app, 80, 12);
-        assert_eq!(rows[1], " ●  task 1");
+        assert_eq!(rows[2], " ●  task 1");
+    }
+
+    #[test]
+    fn task_under_the_cursor_is_whole_on_the_smallest_terminal() {
+        let mut app = app_with(&[]);
+        for title in ["first", "second", "third"] {
+            add(&mut app, title, &["its description"]);
+        }
+        for title in ["third", "second", "first"] {
+            let rows = render(&app, MIN_WIDTH, MIN_HEIGHT);
+            assert_eq!(rows[2], format!(" ●  {title}"));
+            assert_eq!(rows[3], "    its description");
+            press(&mut app, "k");
+        }
     }
 
     #[test]
@@ -1120,7 +1160,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer();
-        for y in 1..3 {
+        for y in 2..4 {
             let row: String = (0..50).map(|x| buffer[(x, y)].symbol()).collect();
             assert!(row.contains('…'), "{row:?}");
         }
@@ -1223,7 +1263,7 @@ mod tests {
     fn first_start_shows_only_the_question() {
         let mut app = fresh_app();
         let rows = render(&app, 80, 24);
-        assert_eq!(rows[0], " termido");
+        assert_eq!(rows[0], header("").trim_end());
         assert!(has(&rows, " First project "));
         assert!(has(&rows, "Name"));
         // The placeholder is the name an empty answer gets.
@@ -1240,7 +1280,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Enter));
         let rows = render(&app, 80, 24);
-        assert_eq!(rows[0], format!("{:<73}0 open", " termido  Garden / Main"));
+        assert_eq!(rows[0], format!("{:<73}0 open", header("Garden / Main")));
         assert!(has(&rows, "No tasks yet. Press n to create one."));
     }
 
@@ -1251,6 +1291,14 @@ mod tests {
         switch_to(&mut app, "long");
         let rows = render(&app, 80, 24);
         assert!(
+            rows[0].starts_with(&header("Long name Long name Long name Long name / Main")),
+            "{:?}",
+            rows[0]
+        );
+
+        // The version is dropped before the name is shortened.
+        let rows = render(&app, 70, 24);
+        assert!(
             rows[0].starts_with(" termido  Long name Long name Long name Long name / Main"),
             "{:?}",
             rows[0]
@@ -1258,7 +1306,11 @@ mod tests {
 
         press(&mut app, "xh");
         let rows = render(&app, MIN_WIDTH, 12);
-        assert!(rows[0].starts_with(" termido  Long name… / History"));
+        assert!(
+            rows[0].starts_with(" termido  Long name… / History"),
+            "{:?}",
+            rows[0]
+        );
         assert!(rows[0].ends_with(" 1 done"));
         assert_eq!(rows[0].width(), (MIN_WIDTH - 1) as usize);
     }
@@ -1273,15 +1325,15 @@ mod tests {
         press(&mut app, "P");
 
         let rows = render(&app, 80, 24);
-        assert_eq!(rows[0], format!("{:<69}3 projects", " termido  Projects"));
-        assert_eq!(rows[1], format!("{:<64} 0 open  0 done", " ○  Empty one"));
-        assert_eq!(rows[2], format!("{:<64}12 open  0 done", " ○  Home"));
+        assert_eq!(rows[0], format!("{:<69}3 projects", header("Projects")));
+        assert_eq!(rows[2], format!("{:<64} 0 open  0 done", " ○  Empty one"));
+        assert_eq!(rows[3], format!("{:<64}12 open  0 done", " ○  Home"));
         assert_eq!(
-            rows[3],
+            rows[4],
             format!("{:<64} 2 open  1 done", " ●  Work  (current)")
         );
-        assert_eq!(rows[4], "");
-        assert!(rows[1..4].iter().all(|row| row.width() == 79));
+        assert_eq!(rows[5], "");
+        assert!(rows[2..5].iter().all(|row| row.width() == 79));
         assert_eq!(
             rows[23],
             " New (n)  Rename (e)  Remove (r)  Open (enter)  Main (m)  Quit (q)"
@@ -1292,8 +1344,8 @@ mod tests {
         // The cursor moves; "(current)" stays with the open project.
         press(&mut app, "k");
         let rows = render(&app, 80, 24);
-        assert!(rows[2].starts_with(" ●  Home"));
-        assert!(rows[3].starts_with(" ○  Work  (current)"));
+        assert!(rows[3].starts_with(" ●  Home"));
+        assert!(rows[4].starts_with(" ○  Work  (current)"));
 
         let mut app = app_with(&[]);
         press(&mut app, "P");
@@ -1307,8 +1359,8 @@ mod tests {
         press(&mut app, "P");
         let rows = render(&app, MIN_WIDTH, 12);
         assert!(rows.iter().all(|row| row.width() <= MIN_WIDTH as usize));
-        assert_eq!(rows[1], " ●  Work  (current)      1 open  0 done");
-        assert_eq!(rows[2], format!(" ○  {}…  1 open  0 done", "x".repeat(18)));
+        assert_eq!(rows[2], " ●  Work  (current)      1 open  0 done");
+        assert_eq!(rows[3], format!(" ○  {}…  1 open  0 done", "x".repeat(18)));
     }
 
     #[test]
@@ -1357,7 +1409,7 @@ mod tests {
         assert!(has(&rows, "○  Workshop"));
         assert!(has(&rows, "2 open"));
         // The task list behind the popup is dimmed, not replaced.
-        assert!(rows[0].starts_with(" termido  Work / Main"));
+        assert!(rows[0].starts_with(&header("Work / Main")));
 
         press(&mut app, "sho");
         let rows = render(&app, 80, 24);

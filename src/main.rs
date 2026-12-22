@@ -77,10 +77,10 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         if let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            // A task takes up to two rows; the header and the commands
-            // take about three more.
+            // A task takes up to three rows, counting the empty one below it;
+            // the header, its empty row and the commands take about four more.
             let height = terminal.size()?.height as usize;
-            app.page = (height.saturating_sub(3) / 2).max(1);
+            app.page = (height.saturating_sub(4) / 3).max(1);
             app.handle_key(key);
         }
     }
